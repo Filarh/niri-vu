@@ -762,8 +762,27 @@ impl State {
     }
 
     /// Finds the niri windows of a process or of its closest ancestor that has windows.
+    ///
+    /// A pid reported from inside a sandbox can match several of our processes (WebKitGTK gives
+    /// every web process its own bubblewrap, and each one is pid 2 inside it). The match is still
+    /// trusted when all of them belong to the same windows, which is the usual case: they are all
+    /// children of the one app.
     fn windows_for_pid(&self, pid: u32, binary: Option<&str>) -> Vec<u64> {
-        let mut pid = resolve_namespaced_pid(pid, binary);
+        let mut found: Option<Vec<u64>> = None;
+        for candidate in resolve_namespaced_pid(pid, binary) {
+            let windows = self.windows_of_ancestors(candidate);
+            if windows.is_empty() {
+                return Vec::new();
+            }
+            match &found {
+                Some(previous) if *previous != windows => return Vec::new(),
+                _ => found = Some(windows),
+            }
+        }
+        found.unwrap_or_default()
+    }
+
+    fn windows_of_ancestors(&self, mut pid: u32) -> Vec<u64> {
         // Bound the walk in case of a malformed process tree.
         for _ in 0..64 {
             if let Some(windows) = self.windows_by_pid.get(&pid) {
@@ -1139,17 +1158,17 @@ fn process_matches(pid: u32, binary: &str) -> bool {
 }
 
 /// Translates the pid a sandboxed process reports about itself (for example inside bubblewrap,
-/// which WebKitGTK and Flatpak use) into its pid in our namespace.
-fn resolve_namespaced_pid(pid: u32, binary: Option<&str>) -> u32 {
+/// which WebKitGTK and Flatpak use) into the pids in our namespace that it may be.
+fn resolve_namespaced_pid(pid: u32, binary: Option<&str>) -> Vec<u32> {
     let Some(binary) = binary.and_then(|b| b.rsplit('/').next()) else {
-        return pid;
+        return vec![pid];
     };
     if process_matches(pid, binary) {
-        return pid;
+        return vec![pid];
     }
 
     let Ok(entries) = fs::read_dir("/proc") else {
-        return pid;
+        return vec![pid];
     };
     let candidates: HashSet<u32> = entries
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
@@ -1163,10 +1182,10 @@ fn resolve_namespaced_pid(pid: u32, binary: Option<&str>) -> u32 {
         .filter(|&candidate| process_matches(candidate, binary))
         .collect();
 
-    // Several sandboxes may reuse the same inner pid; only trust an unambiguous match.
-    if candidates.len() == 1 {
-        candidates.into_iter().next().unwrap()
+    // Several sandboxes may reuse the same inner pid; the caller decides whether they agree.
+    if candidates.is_empty() {
+        vec![pid]
     } else {
-        pid
+        candidates.into_iter().collect()
     }
 }
