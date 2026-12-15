@@ -1156,8 +1156,8 @@ impl State {
                     level.spikes.push(Spike {
                         position: (band_position(band) + jitter).rem_euclid(1.),
                         born: time,
-                        length: 14. + 38. * strength,
-                        width: 2. + 3.5 * strength,
+                        length: 18. + 34. * strength,
+                        width: 4. + 6. * strength,
                     });
                 }
             }
@@ -1439,16 +1439,16 @@ fn peak_to_level(peak: f32, floor_db: f64) -> f64 {
 }
 
 /// Maps a band amplitude to a level in [0, 1] on a dB scale. Bands hold less than the whole
-/// signal, so their scale sits 15 dB lower than the peak level's, and the higher bands, which
-/// carry less energy in most music, get a little boost.
+/// signal, so their scale sits lower than the peak level's, and the higher bands, which carry
+/// less energy in most music, get a little boost.
 fn band_to_level(amplitude: f32, band: usize, floor_db: f64) -> f64 {
     if amplitude.is_nan() || amplitude <= 0. {
         return 0.;
     }
     let tilt = 1.5 * (band as f64 - 4.).max(0.);
     let db = 20. * f64::from(amplitude).log10() + tilt;
-    let floor = floor_db - 15.;
-    let top = -6.;
+    let floor = floor_db - 5.;
+    let top = -10.;
     ((db - floor) / (top - floor)).clamp(0., 1.)
 }
 
@@ -1470,13 +1470,15 @@ fn band_position(band: usize) -> f64 {
 fn glow_profile(fast: &[f64; ALL_BANDS]) -> [f64; PROFILE_LEN] {
     let n = analysis::BANDS;
     std::array::from_fn(|k| {
-        if k < n {
+        let level = if k < n {
             // Left channel, bass to highs.
             fast[k]
         } else {
             // Right channel, highs back down to bass.
             fast[n + (PROFILE_LEN - 1 - k)]
-        }
+        };
+        // Contrast: quieter bands stay thin, loud ones swell.
+        level * level
     })
 }
 
