@@ -29,7 +29,7 @@ use pw::client::{Client, ClientChangeMask, ClientInfoRef, ClientListener};
 use pw::loop_::{Signal, TimerSource};
 use pw::main_loop::MainLoopRc;
 use pw::node::{Node, NodeChangeMask, NodeInfoRef, NodeListener, NodeState};
-use pw::registry::{GlobalObject, RegistryRc};
+use pw::registry::{GlobalObject, Listener as RegistryListener, RegistryRc};
 use pw::spa;
 use pw::spa::support::system::IoFlags;
 use pw::spa::utils::dict::DictRef;
@@ -54,6 +54,9 @@ Options:
 
 /// Media roles of short sounds that are not worth showing.
 const IGNORED_ROLES: &[&str] = &["event", "a11y", "notification", "accessibility"];
+
+/// errno of a broken connection, which PipeWire reports as a negative result.
+const EPIPE: i32 = 32;
 
 /// Smallest level change that is sent to niri.
 const LEVEL_STEP: f64 = 0.01;
@@ -122,8 +125,11 @@ struct Monitor {
 
 /// A PipeWire playback stream (`Stream/Output/Audio` node).
 struct PlaybackStream {
-    _proxy: Node,
+    // Fields drop in order: the listener goes before its proxy.
     _listener: NodeListener,
+    _proxy: Node,
+    /// Distinguishes this binding from earlier ones of a recycled global id.
+    generation: u64,
     name: String,
     serial: Option<String>,
     client: Option<u32>,
@@ -138,8 +144,9 @@ struct PlaybackStream {
 
 /// A PipeWire client, used as a fallback to find the process of a stream.
 struct PwClient {
-    _proxy: Client,
     _listener: ClientListener,
+    _proxy: Client,
+    generation: u64,
     /// The pid the client reports, which may be in another pid namespace.
     app_pid: Option<u32>,
     /// The pid of the socket peer, which is pipewire-pulse for PulseAudio clients.
@@ -177,6 +184,10 @@ struct State {
     hold_ticks: u32,
     streams: HashMap<u32, PlaybackStream>,
     clients: HashMap<u32, PwClient>,
+    /// The registry and its listener; replaced on a resync.
+    registry: Option<(RegistryRc, RegistryListener)>,
+    /// Source of binding generations.
+    generation: u64,
     niri_windows: WindowsState,
     windows_by_pid: HashMap<u32, Vec<u64>>,
     levels: HashMap<u64, WindowLevel>,
@@ -266,17 +277,6 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     let main_loop: &'static MainLoopRc = Box::leak(Box::new(MainLoopRc::new(None)?));
     let context = pw::context::ContextRc::new(main_loop, None)?;
     let core = context.connect_rc(None)?;
-    let registry = core.get_registry_rc()?;
-
-    let _core_listener = core
-        .add_listener_local()
-        .error(move |id, _seq, _res, message| {
-            eprintln!("niri-vu: PipeWire error on object {id}: {message}");
-            if id == pw::core::PW_ID_CORE {
-                main_loop.quit();
-            }
-        })
-        .register();
 
     let _sigint = main_loop
         .loop_()
@@ -312,6 +312,8 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         waker,
         streams: HashMap::new(),
         clients: HashMap::new(),
+        registry: None,
+        generation: 0,
         niri_windows: WindowsState::default(),
         windows_by_pid: HashMap::new(),
         levels: HashMap::new(),
@@ -336,30 +338,40 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
             }
         });
 
+    // Errors on objects other than the core come from bindings that went stale, such as a bind
+    // that raced with the removal of its global, whose id may already belong to a new object.
+    // Recover by resyncing with a fresh registry, a little later so that bursts coalesce.
     let weak = Rc::downgrade(&state);
-    let registry_weak = registry.downgrade();
-    let weak_remove = weak.clone();
-    let _registry_listener = registry
-        .add_listener_local()
-        .global(move |global| {
-            let (Some(state), Some(registry)) = (weak.upgrade(), registry_weak.upgrade()) else {
-                return;
-            };
-            let media_class = global.props.and_then(|props| props.get("media.class"));
-            match global.type_ {
-                ObjectType::Node if media_class == Some("Stream/Output/Audio") => {
-                    add_stream(&state, &registry, global);
-                }
-                ObjectType::Client => add_client(&state, &registry, global),
-                _ => (),
+    let resync = Rc::new(main_loop.loop_().add_timer(move |_| {
+        if let Some(state) = weak.upgrade() {
+            if let Err(err) = resync_registry(&state) {
+                eprintln!("niri-vu: error resyncing with PipeWire: {err}");
+                main_loop.quit();
             }
-        })
-        .global_remove(move |id| {
-            if let Some(state) = weak_remove.upgrade() {
-                state.borrow_mut().remove_global(id);
+        }
+    }));
+    let lost_pipewire = Rc::new(Cell::new(false));
+    let lost = lost_pipewire.clone();
+    let _core_listener = core
+        .add_listener_local()
+        .error(move |id, _seq, res, message| {
+            eprintln!("niri-vu: PipeWire error on object {id}: {message}");
+            if id == pw::core::PW_ID_CORE && res == -EPIPE {
+                // The connection is gone: exit with an error so that the service restarts.
+                lost.set(true);
+                main_loop.quit();
+            } else {
+                // Anything else, such as "unknown resource" for a proxy whose bind failed, is
+                // not fatal.
+                let delay = Some(Duration::from_millis(50));
+                if let Err(err) = resync.update_timer(delay, None).into_sync_result() {
+                    eprintln!("niri-vu: error scheduling a resync: {err}");
+                }
             }
         })
         .register();
+
+    connect_registry(&state)?;
 
     let weak = Rc::downgrade(&state);
     let buffer = RefCell::new(Vec::new());
@@ -459,10 +471,67 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     // Disconnect monitors and drop proxies while the core is still alive.
     state.streams.clear();
     state.clients.clear();
+    state.registry = None;
+    if lost_pipewire.get() {
+        return Err("lost the connection to PipeWire".into());
+    }
     if state.failed {
         return Err("lost the connection to niri".into());
     }
     Ok(())
+}
+
+/// Gets the globals from a new registry, which announces all existing ones first.
+fn connect_registry(state: &Rc<RefCell<State>>) -> Result<(), pw::Error> {
+    let registry = state.borrow().core.get_registry_rc()?;
+
+    let weak = Rc::downgrade(state);
+    let registry_weak = registry.downgrade();
+    let weak_remove = weak.clone();
+    let listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            let (Some(state), Some(registry)) = (weak.upgrade(), registry_weak.upgrade()) else {
+                return;
+            };
+            let media_class = global.props.and_then(|props| props.get("media.class"));
+            match global.type_ {
+                ObjectType::Node if media_class == Some("Stream/Output/Audio") => {
+                    add_stream(&state, &registry, global);
+                }
+                ObjectType::Client => add_client(&state, &registry, global),
+                _ => (),
+            }
+        })
+        .global_remove(move |id| {
+            if let Some(state) = weak_remove.upgrade() {
+                state.borrow_mut().remove_global(id);
+            }
+        })
+        .register();
+
+    state.borrow_mut().registry = Some((registry, listener));
+    Ok(())
+}
+
+/// Drops every binding and starts over from a fresh registry.
+fn resync_registry(state: &Rc<RefCell<State>>) -> Result<(), pw::Error> {
+    eprintln!("niri-vu: resyncing with PipeWire");
+    {
+        let mut state = state.borrow_mut();
+        state.registry = None;
+        state.clients.clear();
+        let streams = std::mem::take(&mut state.streams);
+        let windows: Vec<u64> = streams
+            .into_values()
+            .flat_map(|s| s.windows.clone())
+            .collect();
+        // Windows that still play show up again once their streams are bound anew; until then
+        // their levels decay.
+        state.release_windows(windows);
+        state.update_timer();
+    }
+    connect_registry(state)
 }
 
 fn add_stream(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &GlobalObject<&DictRef>) {
@@ -475,19 +544,21 @@ fn add_stream(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &Global
     };
 
     let id = global.id;
+    let generation = state.borrow_mut().next_generation();
     let weak = Rc::downgrade(state);
     let listener = proxy
         .add_listener_local()
         .info(move |info| {
             if let Some(state) = weak.upgrade() {
-                state.borrow_mut().on_stream_info(id, info);
+                state.borrow_mut().on_stream_info(id, generation, info);
             }
         })
         .register();
 
     let stream = PlaybackStream {
-        _proxy: proxy,
         _listener: listener,
+        _proxy: proxy,
+        generation,
         name: String::new(),
         serial: None,
         client: None,
@@ -498,7 +569,12 @@ fn add_stream(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &Global
         windows: Vec::new(),
         monitor: None,
     };
-    state.borrow_mut().streams.insert(id, stream);
+    // A global id seen again without its removal belongs to a new object: forget the old one.
+    let mut state = state.borrow_mut();
+    if let Some(old) = state.streams.insert(id, stream) {
+        state.release_windows(old.windows.clone());
+        state.update_timer();
+    }
 }
 
 fn add_client(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &GlobalObject<&DictRef>) {
@@ -511,19 +587,21 @@ fn add_client(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &Global
     };
 
     let id = global.id;
+    let generation = state.borrow_mut().next_generation();
     let weak = Rc::downgrade(state);
     let listener = proxy
         .add_listener_local()
         .info(move |info| {
             if let Some(state) = weak.upgrade() {
-                state.borrow_mut().on_client_info(id, info);
+                state.borrow_mut().on_client_info(id, generation, info);
             }
         })
         .register();
 
     let client = PwClient {
-        _proxy: proxy,
         _listener: listener,
+        _proxy: proxy,
+        generation,
         app_pid: None,
         sec_pid: None,
     };
@@ -531,8 +609,18 @@ fn add_client(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &Global
 }
 
 impl State {
-    fn on_stream_info(&mut self, id: u32, info: &NodeInfoRef) {
-        let Some(stream) = self.streams.get_mut(&id) else {
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    fn on_stream_info(&mut self, id: u32, generation: u64, info: &NodeInfoRef) {
+        // Ignore late events of an earlier binding of a recycled id.
+        let Some(stream) = self
+            .streams
+            .get_mut(&id)
+            .filter(|s| s.generation == generation)
+        else {
             return;
         };
 
@@ -558,8 +646,12 @@ impl State {
         self.sync_stream(id);
     }
 
-    fn on_client_info(&mut self, id: u32, info: &ClientInfoRef) {
-        let Some(client) = self.clients.get_mut(&id) else {
+    fn on_client_info(&mut self, id: u32, generation: u64, info: &ClientInfoRef) {
+        let Some(client) = self
+            .clients
+            .get_mut(&id)
+            .filter(|c| c.generation == generation)
+        else {
             return;
         };
         if !info.change_mask().contains(ClientChangeMask::PROPS) {

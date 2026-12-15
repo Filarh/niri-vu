@@ -21,6 +21,9 @@ branch.
   ballistics: 10 ms attack, 300 ms release, and a peak-hold mark that holds for 1 s and then
   falls. It sends `SetWindowBorderLevel` at most once per tick per window, and only when the
   level or peak changes by at least 1%. When a stream stops, its windows decay smoothly to 0.
+- PipeWire recycles global ids, and a bind can race with the removal of its global. Errors from
+  such stale bindings are not fatal: niri-vu drops all its bindings and resyncs from a fresh
+  registry. `scripts/stream-churn-test.sh` exercises this.
 - Requests to niri never block: a new batch only goes out once niri has replied to the previous
   one, so if niri is busy the latest levels are sent when it catches up, with no backlog.
 - The timer only runs while some window shows a level. Once everything has decayed to 0 it stops,
