@@ -88,18 +88,23 @@ const BAND_RELEASE: f64 = 0.12;
 /// Time constant of the slower band envelopes that onsets stand out from, in seconds.
 const BAND_SLOW: f64 = 0.2;
 
-/// How far a band must jump above its slow envelope to burst an ink spike.
+/// How far a band must jump above its slow envelope to fling ink drops.
 const ONSET: f64 = 0.12;
 
-/// Shortest time between two spikes of the same band, in seconds.
-const SPIKE_GAP: f64 = 0.11;
+/// Shortest time between two flings of the same band, in seconds.
+const FLING_GAP: f64 = 0.11;
 
-/// How long a spike lives, and how long it takes to shoot out, in seconds.
-const SPIKE_LIFE: f64 = 0.45;
-const SPIKE_GROW: f64 = 0.06;
+/// Part of a drop's life spent pinching off the glow, before it snaps and flies.
+const DROP_PINCH: f64 = 0.35;
 
-/// Most spikes alive at once on a window, as many as niri draws.
-const MAX_SPIKES: usize = 8;
+/// Drag slowing flying drops, per second.
+const DROP_DRAG: f64 = 7.;
+
+/// Farthest a drop flies out, in logical pixels: within niri's default splatter distance.
+const DROP_REACH: f64 = 38.;
+
+/// Most drops alive at once on a window, as many as niri draws.
+const MAX_DROPS: usize = 10;
 
 /// Glow width values along the window outline sent to niri.
 const PROFILE_LEN: usize = ALL_BANDS;
@@ -211,9 +216,9 @@ struct WindowLevel {
     fast: [f64; ALL_BANDS],
     /// Slow band envelopes, which onsets stand out from.
     slow: [f64; ALL_BANDS],
-    /// When each band last burst a spike.
-    last_spike: [f64; ALL_BANDS],
-    spikes: Vec<Spike>,
+    /// When each band last flung drops.
+    last_fling: [f64; ALL_BANDS],
+    drops: Vec<InkDrop>,
     /// Last level and peak sent to niri.
     sent: (f64, f64),
     /// Last glow profile sent to niri.
@@ -229,39 +234,61 @@ impl Default for WindowLevel {
             peak_speed: 0.,
             fast: [0.; ALL_BANDS],
             slow: [0.; ALL_BANDS],
-            last_spike: [f64::NEG_INFINITY; ALL_BANDS],
-            spikes: Vec::new(),
+            last_fling: [f64::NEG_INFINITY; ALL_BANDS],
+            drops: Vec::new(),
             sent: (0., 0.),
             sent_profile: [0.; PROFILE_LEN],
         }
     }
 }
 
-/// An ink spike bursting out of a window's glow on an onset.
-struct Spike {
-    /// Position along the window outline, like niri's profile.
-    position: f64,
-    /// When it burst, in seconds of ticking.
+/// An ink drop flung off a window's glow on an onset: it pinches off the outline on a thinning
+/// neck, snaps, and flies on, slowing down and fading.
+struct InkDrop {
+    /// Where it breaks off along the outline, like niri's profile positions.
+    base: f64,
+    /// Direction of flight from the outline's normal, in radians.
+    angle: f64,
+    /// Launch speed in logical pixels per second.
+    speed: f64,
+    size: f64,
     born: f64,
-    length: f64,
-    width: f64,
+    life: f64,
 }
 
-impl Spike {
-    /// Its shape at a time: it shoots out, then fades and thins.
-    fn shape(&self, time: f64) -> SpikeShape {
-        let age = time - self.born;
-        let grow = (age / SPIKE_GROW).min(1.);
-        let grow = 1. - (1. - grow).powi(3);
-        let fade = ((age - SPIKE_GROW).max(0.) / (SPIKE_LIFE - SPIKE_GROW)).min(1.);
-        let round = |x: f64| (x * 100.).round() / 100.;
-        SpikeShape {
-            position: (self.position * 10_000.).round() / 10_000.,
-            length: round(self.length * grow),
-            width: round(self.width * (1. - 0.5 * age / SPIKE_LIFE)),
-            alpha: round(0.95 * (1. - fade).powf(1.5)),
+impl InkDrop {
+    /// Its shape at a time, on a window with the given outline length.
+    fn shape(&self, time: f64, perimeter: f64) -> DropShape {
+        let age = (time - self.born).max(0.);
+        let t = (age / self.life).min(1.);
+        // Distance flown with drag, capped within niri's reach.
+        let flown = (self.speed / DROP_DRAG * (1. - (-DROP_DRAG * age).exp())).min(DROP_REACH);
+        let pinch = (t / DROP_PINCH).min(1.);
+        let neck = if pinch < 1. { 1. - pinch * pinch } else { 0. };
+        let fade = ((t - DROP_PINCH) / (1. - DROP_PINCH)).clamp(0., 1.);
+        let along = flown * self.angle.sin() / perimeter.max(1.);
+        let round = |x: f64, k: f64| (x * k).round() / k;
+        DropShape {
+            position: round((self.base + along).rem_euclid(1.), 10_000.),
+            distance: round(flown * self.angle.cos(), 100.),
+            // Swells as it pinches off, then shrinks a little as it flies.
+            size: round(self.size * (0.6 + 0.4 * pinch) * (1. - 0.3 * fade), 100.),
+            alpha: round((1. - fade).powf(1.2), 100.),
+            base: round(self.base, 10_000.),
+            neck: round(neck, 100.),
         }
     }
+}
+
+/// A drop as niri takes it.
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+struct DropShape {
+    position: f64,
+    distance: f64,
+    size: f64,
+    alpha: f64,
+    base: f64,
+    neck: f64,
 }
 
 /// An update for niri.
@@ -270,16 +297,7 @@ struct Update {
     level: f64,
     peak: f64,
     profile: Vec<f64>,
-    spikes: Vec<SpikeShape>,
-}
-
-/// A spike as niri takes it.
-#[derive(Clone, Copy, PartialEq, serde::Serialize)]
-struct SpikeShape {
-    position: f64,
-    length: f64,
-    width: f64,
-    alpha: f64,
+    drops: Vec<DropShape>,
 }
 
 struct State {
@@ -298,9 +316,9 @@ struct State {
     hold_ticks: u32,
     band_release: f64,
     band_slow: f64,
-    /// Seconds of ticking, for spike animation.
+    /// Seconds of ticking, for drop animation.
     time: f64,
-    /// State of a small random generator that scatters spikes a little.
+    /// State of a small random generator that varies drops.
     rng: u64,
     /// Ink blots behind the bar, if enabled.
     bar: Option<bar::Bar>,
@@ -911,12 +929,16 @@ impl State {
             Vec::new()
         };
 
+        // The bar shows everything playing, also streams without a window.
+        let audible = stream.running && !stream.ignored;
+        let want_monitor = !windows.is_empty() || (self.bar.is_some() && audible);
+
         let stream = self.streams.get_mut(&id).unwrap();
-        if stream.windows == windows {
+        if stream.windows == windows && stream.monitor.is_some() == want_monitor {
             return;
         }
 
-        if windows.is_empty() {
+        if !want_monitor {
             stream.monitor = None;
         } else if stream.monitor.is_none() {
             let target = stream.serial.clone().unwrap_or_else(|| id.to_string());
@@ -932,10 +954,12 @@ impl State {
         eprintln!(
             "niri-vu: stream {id} ({}) {}",
             stream.name,
-            if windows.is_empty() {
-                String::from("stopped")
-            } else {
+            if !windows.is_empty() {
                 format!("plays on windows {windows:?}")
+            } else if want_monitor {
+                String::from("plays without a window")
+            } else {
+                String::from("stopped")
             }
         );
 
@@ -1006,7 +1030,7 @@ impl State {
                     level: 0.,
                     peak: 0.,
                     profile: Vec::new(),
-                    spikes: Vec::new(),
+                    drops: Vec::new(),
                 });
             }
         }
@@ -1045,6 +1069,8 @@ impl State {
 
         // Targets of every playing window: its level and band levels, the loudest of its streams.
         let mut targets: HashMap<u64, (f64, [f64; ALL_BANDS])> = HashMap::new();
+        // What the bar shows: the loudest of each band across everything playing.
+        let mut bar_bands = [0f64; ALL_BANDS];
         for stream in self.streams.values() {
             let Some(monitor) = &stream.monitor else {
                 continue;
@@ -1069,6 +1095,9 @@ impl State {
             }
             monitor.last.set((level, age));
             monitor.last_bands.set(bands);
+            for (b, s) in bar_bands.iter_mut().zip(bands) {
+                *b = b.max(s);
+            }
 
             for window in &stream.windows {
                 let target = targets.entry(*window).or_insert((0., [0.; ALL_BANDS]));
@@ -1085,15 +1114,8 @@ impl State {
         // If niri hasn't handled the previous updates yet, don't queue more: the levels keep
         // changing, and the latest ones go out once it catches up. This bounds the latency to one
         // round trip even when niri handles fewer updates than we could send.
-        // The bar shows everything playing: the loudest of each band across all streams.
         if let Some(bar) = &mut self.bar {
-            let mut bands = [0f64; ALL_BANDS];
-            for (_, window_bands) in targets.values() {
-                for (b, w) in bands.iter_mut().zip(window_bands) {
-                    *b = b.max(*w);
-                }
-            }
-            self.bar_wet = bar.update(&bands, dt);
+            self.bar_wet = bar.update(&bar_bands, dt);
         }
 
         let can_send = self.flush() && self.in_flight == 0;
@@ -1134,7 +1156,7 @@ impl State {
                 level.peak = (level.peak - level.peak_speed * dt).max(level.level);
             }
 
-            // Bands: instant attack, quick release; onsets burst spikes out of their stretch.
+            // Bands: instant attack, quick release; onsets fling drops off their stretch.
             for band in 0..ALL_BANDS {
                 let target = bands[band];
                 let fast = &mut level.fast[band];
@@ -1146,37 +1168,54 @@ impl State {
                 let onset = *fast - level.slow[band];
                 level.slow[band] += (*fast - level.slow[band]) * band_slow;
 
-                if onset > ONSET && time - level.last_spike[band] > SPIKE_GAP {
-                    level.last_spike[band] = time;
+                if onset > ONSET && time - level.last_fling[band] > FLING_GAP {
+                    level.last_fling[band] = time;
                     let strength = (0.5 * ((onset - ONSET) / 0.35).min(1.) + 0.5 * *fast).min(1.);
-                    if level.spikes.len() >= MAX_SPIKES {
-                        level.spikes.remove(0);
+                    // A few drops of varied size, launched at varied angles off the normal.
+                    let count = 1 + (strength * 2.5) as usize;
+                    for _ in 0..count {
+                        if level.drops.len() >= MAX_DROPS {
+                            level.drops.remove(0);
+                        }
+                        let r = |rng: &mut u64| next_random(rng);
+                        level.drops.push(InkDrop {
+                            base: (band_position(band) + (r(rng) - 0.5) * 0.012).rem_euclid(1.),
+                            angle: (r(rng) - 0.5) * 1.5,
+                            speed: (140. + 200. * r(rng)) * (0.6 + 0.6 * strength),
+                            size: 1.2 + 2.2 * r(rng) * (0.5 + 0.5 * strength),
+                            born: time,
+                            life: 0.2 + 0.12 * r(rng),
+                        });
                     }
-                    let jitter = (next_random(rng) - 0.5) * 0.016;
-                    level.spikes.push(Spike {
-                        position: (band_position(band) + jitter).rem_euclid(1.),
-                        born: time,
-                        length: 18. + 34. * strength,
-                        width: 4. + 6. * strength,
-                    });
                 }
             }
-            level.spikes.retain(|spike| time - spike.born < SPIKE_LIFE);
+            level.drops.retain(|drop| time - drop.born < drop.life);
 
             let profile = glow_profile(&level.fast);
-            let spikes: Vec<SpikeShape> = level.spikes.iter().map(|s| s.shape(time)).collect();
+            let perimeter = windows
+                .get(window)
+                .map(|w| {
+                    let (width, height) = w.layout.window_size;
+                    2. * f64::from(width + height)
+                })
+                .unwrap_or(2000.);
+            let drops: Vec<DropShape> = level
+                .drops
+                .iter()
+                .map(|d| d.shape(time, perimeter))
+                .collect();
             let widest = profile.iter().copied().fold(0., f64::max);
 
             let silent = level.level < SILENCE
                 && (!show_peak || level.peak < SILENCE)
                 && widest < SILENCE
-                && spikes.is_empty();
+                && drops.is_empty();
             let round = |x: f64| (x * 1000.).round() / 1000.;
             let value = if silent {
                 (0., 0.)
             } else {
                 // The level gates the meter in niri, so it stays on while anything shows.
-                let gate = if spikes.is_empty() { 0. } else { 0.01 };
+                let gate = if drops.is_empty() { 0. } else { 0.01 };
                 (
                     round(level.level.max(widest).max(gate)),
                     if show_peak { round(level.peak) } else { 0. },
@@ -1196,7 +1235,7 @@ impl State {
             let changed = (value.0 - sent_level).abs() >= LEVEL_STEP
                 || (value.1 - sent_peak).abs() >= LEVEL_STEP
                 || profile_changed
-                || !spikes.is_empty()
+                || !drops.is_empty()
                 || (silent && level.sent != (0., 0.));
             if changed && can_send {
                 level.sent = value;
@@ -1206,7 +1245,7 @@ impl State {
                     level: value.0,
                     peak: value.1,
                     profile: if silent { Vec::new() } else { profile.to_vec() },
-                    spikes,
+                    drops,
                 });
             }
 
@@ -1233,7 +1272,7 @@ impl State {
             level,
             peak,
             profile,
-            spikes,
+            drops,
         } = update;
         match &mut self.output {
             Output::DryRun => {
@@ -1248,8 +1287,8 @@ impl State {
                     .map(|v| [' ', '.', ':', '-', '=', '+', '*', '#'][(v * 7.).round() as usize])
                     .collect();
                 println!(
-                    "window {window} ({app_id}) level {level:.3} peak {peak:.3} [{bars}] spikes {}",
-                    spikes.len()
+                    "window {window} ({app_id}) level {level:.3} peak {peak:.3} [{bars}] drops {}",
+                    drops.len()
                 );
             }
             Output::Niri { pending, .. } => {
@@ -1260,7 +1299,7 @@ impl State {
                             "level": level,
                             "peak": peak,
                             "profile": profile,
-                            "spikes": spikes,
+                            "drops": drops,
                         }
                     }
                 });
@@ -1422,7 +1461,7 @@ fn create_monitor(
     })
 }
 
-impl Drop for Monitor {
+impl std::ops::Drop for Monitor {
     fn drop(&mut self) {
         // Stop processing on the data thread before the listener goes away.
         let _ = self.stream.disconnect();
@@ -1592,17 +1631,28 @@ mod tests {
     }
 
     #[test]
-    fn spikes_shoot_out_then_fade() {
-        let spike = Spike {
-            position: 0.1,
+    fn drops_pinch_off_then_fly_and_fade() {
+        let drop = InkDrop {
+            base: 0.1,
+            angle: 0.5,
+            speed: 300.,
+            size: 3.,
             born: 0.,
-            length: 40.,
-            width: 4.,
+            life: 0.3,
         };
-        assert_eq!(spike.shape(0.).length, 0.);
-        let out = spike.shape(SPIKE_GROW);
-        assert_eq!(out.length, 40.);
-        assert!(out.alpha > 0.9);
-        assert!(spike.shape(SPIKE_LIFE * 0.9).alpha < 0.1);
+        let start = drop.shape(0., 2000.);
+        assert_eq!(start.distance, 0.);
+        assert_eq!(start.neck, 1.);
+        assert_eq!(start.alpha, 1.);
+
+        let snapped = drop.shape(0.3 * DROP_PINCH + 0.01, 2000.);
+        assert_eq!(snapped.neck, 0.);
+        assert!(snapped.distance > 0.);
+        // Flung off at an angle, it drifts along the outline too.
+        assert!(snapped.position > 0.1);
+
+        let late = drop.shape(0.29, 2000.);
+        assert!(late.alpha < 0.1);
+        assert!(late.distance <= DROP_REACH);
     }
 }
