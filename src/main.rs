@@ -96,7 +96,10 @@ struct PlaybackStream {
 struct PwClient {
     _proxy: Client,
     _listener: ClientListener,
-    pid: Option<u32>,
+    /// The pid the client reports, which may be in another pid namespace.
+    app_pid: Option<u32>,
+    /// The pid of the socket peer, which is pipewire-pulse for PulseAudio clients.
+    sec_pid: Option<u32>,
 }
 
 #[derive(Default)]
@@ -421,7 +424,8 @@ fn add_client(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &Global
     let client = PwClient {
         _proxy: proxy,
         _listener: listener,
-        pid: None,
+        app_pid: None,
+        sec_pid: None,
     };
     state.borrow_mut().clients.insert(id, client);
 }
@@ -464,7 +468,8 @@ impl State {
         let Some(props) = info.props() else { return };
 
         let parse = |key: &str| props.get(key).and_then(|v| v.parse::<u32>().ok());
-        client.pid = parse("application.process.id").or_else(|| parse("pipewire.sec.pid"));
+        client.app_pid = parse("application.process.id");
+        client.sec_pid = parse("pipewire.sec.pid");
 
         let streams: Vec<u32> = self
             .streams
@@ -514,12 +519,17 @@ impl State {
         };
 
         let windows = if stream.running && !stream.ignored {
-            let pid = stream.pid.or_else(|| {
-                let client = self.clients.get(&stream.client?)?;
-                client.pid
-            });
-            pid.map(|pid| self.windows_for_pid(pid, stream.binary.as_deref()))
-                .unwrap_or_default()
+            let client = stream.client.and_then(|id| self.clients.get(&id));
+            [
+                stream.pid,
+                client.and_then(|c| c.app_pid),
+                client.and_then(|c| c.sec_pid),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|pid| self.windows_for_pid(pid, stream.binary.as_deref()))
+            .find(|windows| !windows.is_empty())
+            .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -804,7 +814,12 @@ fn parent_pid(pid: u32) -> Option<u32> {
     read_status_field(pid, "PPid")?.parse().ok()
 }
 
-fn comm_matches(pid: u32, binary: &str) -> bool {
+/// Whether the process looks like it runs `binary`, by its executable or its (truncated) name.
+fn process_matches(pid: u32, binary: &str) -> bool {
+    let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
+    if exe.is_some_and(|exe| exe.file_name().is_some_and(|name| name == binary)) {
+        return true;
+    }
     let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
         return false;
     };
@@ -819,7 +834,7 @@ fn resolve_namespaced_pid(pid: u32, binary: Option<&str>) -> u32 {
     let Some(binary) = binary.and_then(|b| b.rsplit('/').next()) else {
         return pid;
     };
-    if comm_matches(pid, binary) {
+    if process_matches(pid, binary) {
         return pid;
     }
 
@@ -835,7 +850,7 @@ fn resolve_namespaced_pid(pid: u32, binary: Option<&str>) -> u32 {
                 pids.len() > 1 && pids.last().and_then(|p| p.parse().ok()) == Some(pid)
             })
         })
-        .filter(|&candidate| comm_matches(candidate, binary))
+        .filter(|&candidate| process_matches(candidate, binary))
         .collect();
 
     // Several sandboxes may reuse the same inner pid; only trust an unambiguous match.
