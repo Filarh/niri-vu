@@ -61,6 +61,10 @@ const LEVEL_STEP: f64 = 0.01;
 /// Levels below this count as silence.
 const SILENCE: f64 = 0.005;
 
+/// How long the level of the last buffer holds when no new buffer arrived, in seconds. The audio
+/// quantum can be longer than a tick, which must not read as silence.
+const BUFFER_HOLD: f64 = 0.2;
+
 /// Acceleration of a falling peak mark, in levels per second squared.
 const PEAK_GRAVITY: f64 = 4.;
 
@@ -108,6 +112,10 @@ impl Waker {
 struct Monitor {
     /// Highest absolute sample value since the last tick, as `f32` bits.
     peak: Arc<AtomicU32>,
+    /// Whether a buffer arrived since the last tick.
+    fresh: Arc<AtomicBool>,
+    /// Level measured from the last buffers, and the ticks since they arrived.
+    last: Cell<(f64, u32)>,
     _listener: StreamListener<()>,
     stream: StreamRc,
 }
@@ -159,6 +167,8 @@ struct State {
     core: pw::core::CoreRc,
     output: Output,
     failed: bool,
+    /// Requests sent to niri that it hasn't replied to yet.
+    in_flight: usize,
     timer: Option<TimerSource<'static>>,
     timer_armed: bool,
     waker: Waker,
@@ -296,6 +306,7 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         core: core.clone(),
         output,
         failed: false,
+        in_flight: 0,
         timer: None,
         timer_armed: false,
         waker,
@@ -398,6 +409,7 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         });
 
     let reported = Cell::new(false);
+    let weak = Rc::downgrade(&state);
     let _replies_source = replies.map(|replies| {
         main_loop
             .loop_()
@@ -409,6 +421,13 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
                         main_loop.quit();
                     }
                     Ok(n) => {
+                        // Every reply is one line.
+                        let replies = chunk[..n].iter().filter(|&&b| b == b'\n').count();
+                        if let Some(state) = weak.upgrade() {
+                            let mut state = state.borrow_mut();
+                            state.in_flight = state.in_flight.saturating_sub(replies);
+                        }
+
                         let text = String::from_utf8_lossy(&chunk[..n]);
                         if !reported.get() && text.contains("\"Err\"") {
                             reported.set(true);
@@ -419,7 +438,11 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
                             );
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) => {}
                     Err(err) => {
                         eprintln!("niri-vu: error reading niri replies: {err}");
                         main_loop.quit();
@@ -714,13 +737,25 @@ impl State {
     }
 
     fn tick(&mut self) {
+        let dt = 1. / self.opts.rate;
         let mut targets: HashMap<u64, f64> = HashMap::new();
         for stream in self.streams.values() {
             let Some(monitor) = &stream.monitor else {
                 continue;
             };
-            let peak = f32::from_bits(monitor.peak.swap(0, Ordering::Relaxed));
-            let level = peak_to_level(peak, self.opts.floor_db);
+            let (mut level, mut age) = monitor.last.get();
+            if monitor.fresh.swap(false, Ordering::Relaxed) {
+                let peak = f32::from_bits(monitor.peak.swap(0, Ordering::Relaxed));
+                level = peak_to_level(peak, self.opts.floor_db);
+                age = 0;
+            } else {
+                // No buffer this tick: keep the last level for a little while.
+                age = age.saturating_add(1);
+                if f64::from(age) * dt > BUFFER_HOLD {
+                    level = 0.;
+                }
+            }
+            monitor.last.set((level, age));
             for window in &stream.windows {
                 let target = targets.entry(*window).or_default();
                 *target = target.max(level);
@@ -730,11 +765,11 @@ impl State {
             }
         }
 
-        // If niri hasn't taken the previous updates yet, don't queue more: the levels keep
-        // changing, and the latest ones go out once it catches up.
-        let can_send = self.flush();
+        // If niri hasn't handled the previous updates yet, don't queue more: the levels keep
+        // changing, and the latest ones go out once it catches up. This bounds the latency to one
+        // round trip even when niri handles fewer updates than we could send.
+        let can_send = self.flush() && self.in_flight == 0;
 
-        let dt = 1. / self.opts.rate;
         let show_peak = self.hold_ticks > 0;
         let mut updates = Vec::new();
         let windows = &self.niri_windows.windows;
@@ -820,6 +855,7 @@ impl State {
                 });
                 serde_json::to_writer(&mut *pending, &request).unwrap();
                 pending.push(b'\n');
+                self.in_flight += 1;
             }
         }
     }
@@ -892,6 +928,8 @@ fn create_monitor(
 
     let peak = Arc::new(AtomicU32::new(0));
     let peak_rt = peak.clone();
+    let fresh = Arc::new(AtomicBool::new(false));
+    let fresh_rt = fresh.clone();
     // Runs on the PipeWire data thread, so it only touches the atomic.
     let listener = stream
         .add_local_listener_with_user_data(())
@@ -914,6 +952,7 @@ fn create_monitor(
             }
             // Bits of non-negative floats order like the floats themselves.
             peak_rt.fetch_max(max.to_bits(), Ordering::Relaxed);
+            fresh_rt.store(true, Ordering::Relaxed);
             waker.on_peak(max);
         })
         .register()?;
@@ -947,6 +986,8 @@ fn create_monitor(
 
     Ok(Monitor {
         peak,
+        fresh,
+        last: Cell::new((0., 0)),
         _listener: listener,
         stream,
     })
