@@ -2,7 +2,7 @@
 name = "niri-vu"
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 license = "GPL-3.0-or-later"
 description = "Shows the audio level of every window that plays sound on its niri border"
 repository = "https://github.com/Filarh/niri-vu"
@@ -13,6 +13,9 @@ pipewire = "0.9.2"
 realfft = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [profile.release]
 lto = "thin"

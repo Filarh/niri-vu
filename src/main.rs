@@ -23,6 +23,7 @@ use std::time::Duration;
 use std::{env, fs, process};
 
 mod analysis;
+mod bar;
 
 use niri_ipc::state::{EventStreamStatePart as _, WindowsState};
 use niri_ipc::{Event, Request};
@@ -52,6 +53,16 @@ Options:
       --attack <MS>     Rise time constant in milliseconds [default: 10]
       --release <MS>    Fall time constant in milliseconds [default: 300]
       --hold <MS>       How long the peak mark holds before falling, 0 to hide it [default: 1000]
+
+Ink blots behind a top bar, from the same analysis (off unless --bar is given):
+      --bar                 Show the spectrum as ink blots on a layer behind a top bar
+      --bar-height <PX>     Height of the bar [default: 34]
+      --bar-margin-top <PX> Top margin of the bar [default: 6]
+      --bar-margin-x <PX>   Left and right margins of the bar [default: 8]
+      --bar-radius <PX>     Corner radius of the bar [default: 17]
+      --bar-alpha <A>       Opacity of the ink [default: 0.8]
+      --bar-colors <FILE>   GTK CSS with @define-color primary, primary_container and tertiary
+                            [default: ~/.config/ironbar/colors.css]
   -h, --help            Print help
   -V, --version         Print version";
 
@@ -106,6 +117,7 @@ struct Options {
     attack_ms: f64,
     release_ms: f64,
     hold_ms: f64,
+    bar: Option<bar::BarOptions>,
 }
 
 /// Where window levels go.
@@ -290,6 +302,10 @@ struct State {
     time: f64,
     /// State of a small random generator that scatters spikes a little.
     rng: u64,
+    /// Ink blots behind the bar, if enabled.
+    bar: Option<bar::Bar>,
+    /// Whether the bar still shows ink, so that ticking goes on.
+    bar_wet: bool,
     streams: HashMap<u32, PlaybackStream>,
     clients: HashMap<u32, PwClient>,
     /// The registry and its listener; replaced on a resync.
@@ -317,6 +333,19 @@ fn parse_args() -> Options {
         attack_ms: 10.,
         release_ms: 300.,
         hold_ms: 1000.,
+        bar: None,
+    };
+    let mut bar = false;
+    let mut bar_opts = bar::BarOptions {
+        height: 34,
+        margin_top: 6,
+        margin_x: 8,
+        radius: 17.,
+        alpha: 0.8,
+        colors: env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default()
+            .join(".config/ironbar/colors.css"),
     };
 
     fn number(args: &mut impl Iterator<Item = String>, name: &str, min: f64, max: f64) -> f64 {
@@ -339,6 +368,23 @@ fn parse_args() -> Options {
             "--attack" => opts.attack_ms = number(&mut args, "--attack", 0., 10_000.),
             "--release" => opts.release_ms = number(&mut args, "--release", 0., 10_000.),
             "--hold" => opts.hold_ms = number(&mut args, "--hold", 0., 10_000.),
+            "--bar" => bar = true,
+            "--bar-height" => bar_opts.height = number(&mut args, "--bar-height", 1., 1000.) as u32,
+            "--bar-margin-top" => {
+                bar_opts.margin_top = number(&mut args, "--bar-margin-top", 0., 1000.) as i32;
+            }
+            "--bar-margin-x" => {
+                bar_opts.margin_x = number(&mut args, "--bar-margin-x", 0., 1000.) as i32;
+            }
+            "--bar-radius" => bar_opts.radius = number(&mut args, "--bar-radius", 0., 1000.) as f32,
+            "--bar-alpha" => bar_opts.alpha = number(&mut args, "--bar-alpha", 0., 1.) as f32,
+            "--bar-colors" => match args.next() {
+                Some(path) => bar_opts.colors = path.into(),
+                None => {
+                    eprintln!("niri-vu: --bar-colors needs a file");
+                    process::exit(2);
+                }
+            },
             "-h" | "--help" => {
                 println!("{USAGE}");
                 process::exit(0);
@@ -354,10 +400,14 @@ fn parse_args() -> Options {
         }
     }
 
+    if bar {
+        opts.bar = Some(bar_opts);
+    }
     opts
 }
 
-fn run(opts: Options) -> Result<(), Box<dyn Error>> {
+fn run(mut opts: Options) -> Result<(), Box<dyn Error>> {
+    let bar_opts = opts.bar.take();
     let socket_path = env::var_os("NIRI_SOCKET").ok_or("NIRI_SOCKET is not set")?;
 
     // Window events: the initial burst carries all windows, then changes follow.
@@ -414,6 +464,8 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         band_slow: smoothing_coefficient(dt, BAND_SLOW * 1000.),
         time: 0.,
         rng: 0x9e37_79b9_7f4a_7c15,
+        bar: None,
+        bar_wet: false,
         opts,
         main_loop,
         core: core.clone(),
@@ -450,6 +502,26 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
                 state.borrow_mut().update_timer();
             }
         });
+
+    // The ink blots behind the bar, drawn from the same analysis.
+    let _bar_source = match bar_opts {
+        Some(bar_opts) => {
+            let bar =
+                bar::Bar::new(bar_opts).map_err(|err| format!("error creating the bar: {err}"))?;
+            let fd = bar.fd()?;
+            state.borrow_mut().bar = Some(bar);
+            let weak = Rc::downgrade(&state);
+            Some(main_loop.loop_().add_io(fd, IoFlags::IN, move |_| {
+                let Some(state) = weak.upgrade() else { return };
+                let mut state = state.borrow_mut();
+                let alive = state.bar.as_mut().is_some_and(|bar| bar.dispatch());
+                if !alive && state.bar.take().is_some() {
+                    eprintln!("niri-vu: the bar is gone");
+                }
+            }))
+        }
+        None => None,
+    };
 
     // Errors on objects other than the core come from bindings that went stale, such as a bind
     // that raced with the removal of its global, whose id may already belong to a new object.
@@ -943,8 +1015,9 @@ impl State {
     /// Runs the timer only while some window shows a level or a monitor hears sound.
     fn update_timer(&mut self) {
         let monitoring = self.streams.values().any(|s| s.monitor.is_some());
-        let active =
-            !self.levels.is_empty() || (monitoring && !self.waker.asleep.load(Ordering::Acquire));
+        let active = !self.levels.is_empty()
+            || self.bar_wet
+            || (monitoring && !self.waker.asleep.load(Ordering::Acquire));
         if !active {
             // Let the data thread wake us up again when sound starts.
             self.waker.asleep.store(true, Ordering::Release);
@@ -1012,6 +1085,17 @@ impl State {
         // If niri hasn't handled the previous updates yet, don't queue more: the levels keep
         // changing, and the latest ones go out once it catches up. This bounds the latency to one
         // round trip even when niri handles fewer updates than we could send.
+        // The bar shows everything playing: the loudest of each band across all streams.
+        if let Some(bar) = &mut self.bar {
+            let mut bands = [0f64; ALL_BANDS];
+            for (_, window_bands) in targets.values() {
+                for (b, w) in bands.iter_mut().zip(window_bands) {
+                    *b = b.max(*w);
+                }
+            }
+            self.bar_wet = bar.update(&bands, dt);
+        }
+
         let can_send = self.flush() && self.in_flight == 0;
 
         let show_peak = self.hold_ticks > 0;
@@ -1135,7 +1219,7 @@ impl State {
         }
         self.flush();
 
-        if self.levels.is_empty() {
+        if self.levels.is_empty() && !self.bar_wet {
             // Everything is silent: sleep until a monitor hears sound.
             self.waker.asleep.store(true, Ordering::Release);
         }
