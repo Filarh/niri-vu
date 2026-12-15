@@ -161,10 +161,10 @@ impl BarMeter {
 
     pub fn frame(&self) -> BarFrame {
         let mut frame = BarFrame::DRY;
-        for (blot, fast) in frame.blots.iter_mut().zip(self.fast) {
-            // Contrast: quieter bands stay small, loud ones swell.
+        for (band, (blot, fast)) in frame.blots.iter_mut().zip(self.fast).enumerate() {
+            // Contrast: every band swells on its own peaks.
             if fast >= DRY {
-                *blot = self.contrast.apply(fast) as f32;
+                *blot = self.contrast.apply_with_body(band, fast, 0.3) as f32;
             }
         }
         for splash in self.splashes.iter().flatten() {

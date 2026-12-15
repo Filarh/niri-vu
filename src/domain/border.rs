@@ -243,13 +243,13 @@ impl BorderMeter {
                 self.last_fling[band] = time;
                 let strength = (0.5 * ((onset - ONSET) / 0.35).min(1.) + 0.5 * fast).min(1.);
                 // A few drops of varied size, launched at varied angles off the normal.
-                let count = 1 + (strength * 3.) as usize;
+                let count = 2 + (strength * 5.) as usize;
                 for _ in 0..count {
                     self.add_drop(InkDrop {
                         base: (band_position(band) + (rng.next() - 0.5) * 0.012).rem_euclid(1.),
                         angle: (rng.next() - 0.5) * 1.5,
                         speed: (140. + 200. * rng.next()) * (0.6 + 0.6 * strength),
-                        size: 1.6 + 2.8 * rng.next() * (0.5 + 0.5 * strength),
+                        size: 2.2 + 3. * rng.next() * (0.6 + 0.4 * strength),
                         born: time,
                         life: 0.2 + 0.12 * rng.next(),
                     });
@@ -288,7 +288,9 @@ impl BorderMeter {
         }
 
         // Every stretch shows its band; the bands leading now swell to the full width.
-        let profile = glow_profile(&self.fast.map(|f| self.contrast.apply_with_body(f, 0.6)));
+        let shown: [f64; ALL] =
+            std::array::from_fn(|band| self.contrast.apply_with_body(band, self.fast[band], 0.6));
+        let profile = glow_profile(&shown);
         let widest = profile.iter().copied().fold(0., f64::max);
         let show_peak = b.hold_ticks > 0;
         let silent = self.level < SILENCE
