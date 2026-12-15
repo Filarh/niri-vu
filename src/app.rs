@@ -77,7 +77,9 @@ impl<A: AudioSource, B: BorderSink, R: BarSink> App<A, B, R> {
                     *t = t.max(band);
                 }
                 if level > 0. {
-                    meters.entry(*window).or_default();
+                    meters
+                        .entry(*window)
+                        .or_insert_with(|| BorderMeter::new(&b));
                 }
             }
         });
@@ -267,11 +269,11 @@ mod tests {
         assert!(border.len() > 30, "{}", border.len());
         assert!(border.iter().any(|(_, f)| f.drop_count > 0));
         assert!(bar.iter().any(|f| f.droplet_count > 0));
-        // The glow varies along the outline rather than swelling evenly.
+        // The glow varies strongly along the outline: loud bands swell, quiet ones stay thin.
         let uneven = border.iter().any(|(_, f)| {
             let max = f.profile.iter().copied().fold(0., f64::max);
             let min = f.profile.iter().copied().fold(1., f64::min);
-            max - min > 0.3
+            max - min > 0.6
         });
         assert!(uneven);
         // It ends cleared.

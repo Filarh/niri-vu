@@ -3,5 +3,6 @@
 
 pub mod bar;
 pub mod border;
+pub mod contrast;
 pub mod rng;
 pub mod spectrum;

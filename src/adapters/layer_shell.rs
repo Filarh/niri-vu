@@ -466,8 +466,9 @@ impl Ink {
                 continue;
             }
             let cx = blot_x(band) * w;
-            let rx = spacing * (0.45 + 1.4 * level);
-            let ry = 1.5 + level * h * 0.85;
+            // Distinct blots, which only touch when loud.
+            let rx = spacing * (0.3 + 1.0 * level);
+            let ry = 1. + level * h * 0.9;
             splat(
                 &mut self.field,
                 width,

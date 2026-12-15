@@ -1,6 +1,7 @@
 //! The meter behind the bar: the spectrum as ink blots along it, with droplets splashed on
 //! onsets. Pure and resolution-independent: positions are fractions of the bar.
 
+use super::contrast::Contrast;
 use super::rng::Rng;
 use super::spectrum::{ALL, BANDS};
 
@@ -87,6 +88,7 @@ pub struct BarMeter {
     release: f64,
     slow_coefficient: f64,
     dt: f64,
+    contrast: Contrast,
 }
 
 impl BarMeter {
@@ -99,6 +101,7 @@ impl BarMeter {
             release: 1. - (-dt / RELEASE).exp(),
             slow_coefficient: 1. - (-dt / SLOW).exp(),
             dt,
+            contrast: Contrast::new(dt),
         }
     }
 
@@ -131,6 +134,8 @@ impl BarMeter {
             }
         }
 
+        self.contrast.update(&self.fast);
+
         for slot in &mut self.splashes {
             if let Some(splash) = slot {
                 splash.age += self.dt;
@@ -157,9 +162,9 @@ impl BarMeter {
     pub fn frame(&self) -> BarFrame {
         let mut frame = BarFrame::DRY;
         for (blot, fast) in frame.blots.iter_mut().zip(self.fast) {
-            // Contrast: quieter bands stay small, loud ones swell into each other.
+            // Contrast: quieter bands stay small, loud ones swell.
             if fast >= DRY {
-                *blot = (fast * fast) as f32;
+                *blot = self.contrast.apply(fast) as f32;
             }
         }
         for splash in self.splashes.iter().flatten() {

@@ -2,6 +2,7 @@
 //! its spectrum around the window, and ink drops flung off on onsets. Pure and deterministic:
 //! time, randomness and the window's size come in from the caller.
 
+use super::contrast::Contrast;
 use super::rng::Rng;
 use super::spectrum::{ALL, BANDS};
 
@@ -170,6 +171,8 @@ pub struct BorderMeter {
     fast: [f64; ALL],
     /// Slow band envelopes, which onsets stand out from.
     slow: [f64; ALL],
+    /// Contrast of the glow between the bands.
+    contrast: Contrast,
     last_fling: [f64; ALL],
     drops: [Option<InkDrop>; MAX_DROPS],
     /// Next slot to reuse when all are taken: the oldest.
@@ -177,8 +180,8 @@ pub struct BorderMeter {
     sent: BorderFrame,
 }
 
-impl Default for BorderMeter {
-    fn default() -> Self {
+impl BorderMeter {
+    pub fn new(b: &Ballistics) -> Self {
         Self {
             level: 0.,
             peak: 0.,
@@ -186,6 +189,7 @@ impl Default for BorderMeter {
             peak_speed: 0.,
             fast: [0.; ALL],
             slow: [0.; ALL],
+            contrast: Contrast::new(b.dt),
             last_fling: [f64::NEG_INFINITY; ALL],
             drops: [None; MAX_DROPS],
             next_drop: 0,
@@ -239,19 +243,21 @@ impl BorderMeter {
                 self.last_fling[band] = time;
                 let strength = (0.5 * ((onset - ONSET) / 0.35).min(1.) + 0.5 * fast).min(1.);
                 // A few drops of varied size, launched at varied angles off the normal.
-                let count = 1 + (strength * 2.5) as usize;
+                let count = 1 + (strength * 3.) as usize;
                 for _ in 0..count {
                     self.add_drop(InkDrop {
                         base: (band_position(band) + (rng.next() - 0.5) * 0.012).rem_euclid(1.),
                         angle: (rng.next() - 0.5) * 1.5,
                         speed: (140. + 200. * rng.next()) * (0.6 + 0.6 * strength),
-                        size: 1.2 + 2.2 * rng.next() * (0.5 + 0.5 * strength),
+                        size: 1.6 + 2.8 * rng.next() * (0.5 + 0.5 * strength),
                         born: time,
                         life: 0.2 + 0.12 * rng.next(),
                     });
                 }
             }
         }
+
+        self.contrast.update(&self.fast);
 
         for slot in &mut self.drops {
             if slot.is_some_and(|d| time - d.born >= d.life) {
@@ -281,7 +287,7 @@ impl BorderMeter {
             frame.drop_count += 1;
         }
 
-        let profile = glow_profile(&self.fast);
+        let profile = glow_profile(&self.fast.map(|f| self.contrast.apply(f)));
         let widest = profile.iter().copied().fold(0., f64::max);
         let show_peak = b.hold_ticks > 0;
         let silent = self.level < SILENCE
@@ -340,17 +346,15 @@ pub fn band_position(band: usize) -> f64 {
 
 /// The glow width for equal stretches of the outline, from the bottom center clockwise: one
 /// stretch per band, laid out like `band_position()`.
-pub fn glow_profile(fast: &[f64; ALL]) -> [f64; PROFILE_LEN] {
+pub fn glow_profile(bands: &[f64; ALL]) -> [f64; PROFILE_LEN] {
     std::array::from_fn(|k| {
-        let level = if k < BANDS {
+        if k < BANDS {
             // Left channel, bass to highs.
-            fast[k]
+            bands[k]
         } else {
             // Right channel, highs back down to bass.
-            fast[BANDS + (PROFILE_LEN - 1 - k)]
-        };
-        // Contrast: quieter bands stay thin, loud ones swell.
-        level * level
+            bands[BANDS + (PROFILE_LEN - 1 - k)]
+        }
     })
 }
 
@@ -421,7 +425,7 @@ mod tests {
     fn a_hit_flings_drops_and_silence_settles_to_nothing() {
         let b = ballistics();
         let mut rng = Rng::new(1);
-        let mut meter = BorderMeter::default();
+        let mut meter = BorderMeter::new(&b);
         let mut time = 0.;
 
         // A sudden loud bass.
@@ -454,7 +458,7 @@ mod tests {
     fn drops_never_exceed_the_pool() {
         let b = ballistics();
         let mut rng = Rng::new(7);
-        let mut meter = BorderMeter::default();
+        let mut meter = BorderMeter::new(&b);
         let mut time = 0.;
         // Every band hits on every gap.
         for i in 0..200 {
