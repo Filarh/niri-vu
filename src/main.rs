@@ -213,8 +213,12 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         })
         .register();
 
-    let _sigint = main_loop.loop_().add_signal_local(Signal::SIGINT, move || main_loop.quit());
-    let _sigterm = main_loop.loop_().add_signal_local(Signal::SIGTERM, move || main_loop.quit());
+    let _sigint = main_loop
+        .loop_()
+        .add_signal_local(Signal::SIGINT, move || main_loop.quit());
+    let _sigterm = main_loop
+        .loop_()
+        .add_signal_local(Signal::SIGTERM, move || main_loop.quit());
 
     let dt = 1. / opts.rate;
     let state = Rc::new(RefCell::new(State {
@@ -269,74 +273,80 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
 
     let weak = Rc::downgrade(&state);
     let buffer = RefCell::new(Vec::new());
-    let _events_source = main_loop.loop_().add_io(events, IoFlags::IN, move |socket| {
-        let mut chunk = [0; 16 * 1024];
-        let n = match socket.read(&mut chunk) {
-            Ok(0) => {
-                eprintln!("niri-vu: niri closed the event stream");
-                main_loop.quit();
-                return;
-            }
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => return,
-            Err(err) => {
-                eprintln!("niri-vu: error reading niri events: {err}");
-                main_loop.quit();
-                return;
-            }
-        };
+    let _events_source = main_loop
+        .loop_()
+        .add_io(events, IoFlags::IN, move |socket| {
+            let mut chunk = [0; 16 * 1024];
+            let n = match socket.read(&mut chunk) {
+                Ok(0) => {
+                    eprintln!("niri-vu: niri closed the event stream");
+                    main_loop.quit();
+                    return;
+                }
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => return,
+                Err(err) => {
+                    eprintln!("niri-vu: error reading niri events: {err}");
+                    main_loop.quit();
+                    return;
+                }
+            };
 
-        let Some(state) = weak.upgrade() else { return };
-        let mut buffer = buffer.borrow_mut();
-        buffer.extend_from_slice(&chunk[..n]);
+            let Some(state) = weak.upgrade() else { return };
+            let mut buffer = buffer.borrow_mut();
+            buffer.extend_from_slice(&chunk[..n]);
 
-        let mut windows_changed = false;
-        let mut state = state.borrow_mut();
-        while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=end).collect();
-            // The first line is the reply to the request; events of newer niri versions that
-            // this build doesn't know are skipped too.
-            let Ok(event) = serde_json::from_slice::<Event>(&line) else { continue };
-            windows_changed |= matches!(
-                event,
-                Event::WindowsChanged { .. }
-                    | Event::WindowOpenedOrChanged { .. }
-                    | Event::WindowClosed { .. }
-            );
-            state.niri_windows.apply(event);
-        }
-        if windows_changed {
-            state.on_windows_changed();
-        }
-    });
+            let mut windows_changed = false;
+            let mut state = state.borrow_mut();
+            while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=end).collect();
+                // The first line is the reply to the request; events of newer niri versions that
+                // this build doesn't know are skipped too.
+                let Ok(event) = serde_json::from_slice::<Event>(&line) else {
+                    continue;
+                };
+                windows_changed |= matches!(
+                    event,
+                    Event::WindowsChanged { .. }
+                        | Event::WindowOpenedOrChanged { .. }
+                        | Event::WindowClosed { .. }
+                );
+                state.niri_windows.apply(event);
+            }
+            if windows_changed {
+                state.on_windows_changed();
+            }
+        });
 
     let reported = Cell::new(false);
     let _replies_source = replies.map(|replies| {
-        main_loop.loop_().add_io(replies, IoFlags::IN, move |socket| {
-            let mut chunk = [0; 4096];
-            match socket.read(&mut chunk) {
-                Ok(0) => {
-                    eprintln!("niri-vu: niri closed the connection");
-                    main_loop.quit();
-                }
-                Ok(n) => {
-                    let text = String::from_utf8_lossy(&chunk[..n]);
-                    if !reported.get() && text.contains("\"Err\"") {
-                        reported.set(true);
-                        eprintln!(
-                            "niri-vu: niri rejected a request (does it support \
+        main_loop
+            .loop_()
+            .add_io(replies, IoFlags::IN, move |socket| {
+                let mut chunk = [0; 4096];
+                match socket.read(&mut chunk) {
+                    Ok(0) => {
+                        eprintln!("niri-vu: niri closed the connection");
+                        main_loop.quit();
+                    }
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]);
+                        if !reported.get() && text.contains("\"Err\"") {
+                            reported.set(true);
+                            eprintln!(
+                                "niri-vu: niri rejected a request (does it support \
                              SetWindowBorderLevel?): {}",
-                            text.trim()
-                        );
+                                text.trim()
+                            );
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                    Err(err) => {
+                        eprintln!("niri-vu: error reading niri replies: {err}");
+                        main_loop.quit();
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
-                Err(err) => {
-                    eprintln!("niri-vu: error reading niri replies: {err}");
-                    main_loop.quit();
-                }
-            }
-        })
+            })
     });
 
     main_loop.run();
@@ -418,7 +428,9 @@ fn add_client(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &Global
 
 impl State {
     fn on_stream_info(&mut self, id: u32, info: &NodeInfoRef) {
-        let Some(stream) = self.streams.get_mut(&id) else { return };
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
 
         if info.change_mask().contains(NodeChangeMask::PROPS) {
             if let Some(props) = info.props() {
@@ -432,9 +444,9 @@ impl State {
                 stream.client = parse("client.id");
                 stream.pid = parse("application.process.id");
                 stream.binary = props.get("application.process.binary").map(str::to_owned);
-                stream.ignored = props.get("media.role").is_some_and(|role| {
-                    IGNORED_ROLES.iter().any(|r| r.eq_ignore_ascii_case(role))
-                });
+                stream.ignored = props
+                    .get("media.role")
+                    .is_some_and(|role| IGNORED_ROLES.iter().any(|r| r.eq_ignore_ascii_case(role)));
             }
         }
         stream.running = matches!(info.state(), NodeState::Running);
@@ -443,7 +455,9 @@ impl State {
     }
 
     fn on_client_info(&mut self, id: u32, info: &ClientInfoRef) {
-        let Some(client) = self.clients.get_mut(&id) else { return };
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
         if !info.change_mask().contains(ClientChangeMask::PROPS) {
             return;
         }
@@ -495,7 +509,9 @@ impl State {
 
     /// Starts or stops monitoring a stream according to its state and window.
     fn sync_stream(&mut self, id: u32) {
-        let Some(stream) = self.streams.get(&id) else { return };
+        let Some(stream) = self.streams.get(&id) else {
+            return;
+        };
 
         let windows = if stream.running && !stream.ignored {
             let pid = stream.pid.or_else(|| {
@@ -575,7 +591,11 @@ impl State {
     fn clear_all_levels(&mut self) {
         let windows: Vec<u64> = self.levels.keys().copied().collect();
         for window in windows {
-            if self.levels.remove(&window).is_some_and(|level| level.sent != 0.) {
+            if self
+                .levels
+                .remove(&window)
+                .is_some_and(|level| level.sent != 0.)
+            {
                 self.send(window, 0.);
             }
         }
@@ -604,7 +624,9 @@ impl State {
     fn tick(&mut self) {
         let mut targets: HashMap<u64, f64> = HashMap::new();
         for stream in self.streams.values() {
-            let Some(monitor) = &stream.monitor else { continue };
+            let Some(monitor) = &stream.monitor else {
+                continue;
+            };
             let peak = f32::from_bits(monitor.peak.swap(0, Ordering::Relaxed));
             let level = peak_to_level(peak, self.opts.floor_db);
             for window in &stream.windows {
@@ -690,7 +712,9 @@ fn create_monitor(core: &pw::core::CoreRc, target: &str) -> Result<Monitor, pw::
     let listener = stream
         .add_local_listener_with_user_data(())
         .process(move |stream, _| {
-            let Some(mut buffer) = stream.dequeue_buffer() else { return };
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
             let mut max = 0f32;
             for data in buffer.datas_mut() {
                 let chunk = data.chunk();
@@ -799,7 +823,9 @@ fn resolve_namespaced_pid(pid: u32, binary: Option<&str>) -> u32 {
         return pid;
     }
 
-    let Ok(entries) = fs::read_dir("/proc") else { return pid };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return pid;
+    };
     let candidates: HashSet<u32> = entries
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
         .filter(|&candidate: &u32| {
