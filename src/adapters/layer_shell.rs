@@ -176,8 +176,9 @@ impl LayerShellBar {
 impl BarSink for LayerShellBar {
     fn show(&mut self, frame: &BarFrame) {
         let surface = &mut self.surface;
-        // Nothing new to draw.
-        if surface.latest.is_none() && *frame == surface.drawn {
+        // Nothing worth a new frame: every frame makes the compositor redo the bar's background
+        // effect, so small changes wait until they add up.
+        if surface.latest.is_none() && !worth_drawing(frame, &surface.drawn) {
             return;
         }
         if surface.drawn.is_dry() && !frame.is_dry() {
@@ -530,6 +531,22 @@ impl Ink {
     }
 }
 
+/// Smallest change of a blot worth a new frame.
+const BLOT_STEP: f32 = 0.02;
+
+/// Whether a frame differs visibly from the one drawn: a blot changed enough, droplets show, or
+/// the ink dried or appeared.
+fn worth_drawing(frame: &BarFrame, drawn: &BarFrame) -> bool {
+    frame.droplet_count > 0
+        || drawn.droplet_count > 0
+        || frame.is_dry() != drawn.is_dry()
+        || frame
+            .blots
+            .iter()
+            .zip(&drawn.blots)
+            .any(|(a, b)| (a - b).abs() >= BLOT_STEP)
+}
+
 /// Adds an elliptic metaball to the field.
 #[allow(clippy::too_many_arguments)]
 fn splat(
@@ -705,6 +722,19 @@ mod tests {
         };
         frame.droplet_count = 1;
         ink.render(&frame, 200, 17, 8.5, 0.8);
+    }
+
+    #[test]
+    fn small_changes_wait_and_drying_is_drawn() {
+        let mut a = BarFrame::DRY;
+        a.blots[3] = 0.5;
+        let mut b = a.clone();
+        b.blots[3] = 0.51;
+        assert!(!worth_drawing(&b, &a));
+        b.blots[3] = 0.55;
+        assert!(worth_drawing(&b, &a));
+        assert!(worth_drawing(&BarFrame::DRY, &a));
+        assert!(!worth_drawing(&BarFrame::DRY, &BarFrame::DRY));
     }
 
     #[test]

@@ -60,7 +60,7 @@ Ink blots behind a top bar, from the same analysis (off unless --bar is given):
       --bar-radius <PX>     Corner radius of the bar [default: 17]
       --bar-alpha <A>       Opacity of the ink [default: 0.8]
       --bar-fps <FPS>       Most frames per second; each one makes the compositor redo the bar's
-                            background effect over the ink [default: 30]
+                            background effect over the ink [default: 20]
       --bar-colors <FILE>   GTK CSS with @define-color primary, primary_container and tertiary
                             [default: ~/.config/ironbar/colors.css]
   -h, --help            Print help
@@ -136,7 +136,7 @@ fn parse_args() -> Options {
         margin_x: 8,
         radius: 17.,
         alpha: 0.8,
-        fps: 30.,
+        fps: 20.,
         colors: env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default()
@@ -291,14 +291,19 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
             }
         });
 
+    // Without its Wayland connection the session is gone: exit with an error rather than
+    // watching a dead connection.
+    let lost_wayland = Rc::new(Cell::new(false));
+    let lost = lost_wayland.clone();
     let weak = Rc::downgrade(&rt);
     let _bar_source = bar_fd.map(|fd| {
         main_loop.loop_().add_io(fd, IoFlags::IN, move |_| {
             let Some(rt) = weak.upgrade() else { return };
             let mut rt = rt.borrow_mut();
             let alive = rt.app.bar.as_mut().is_some_and(LayerShellBar::dispatch);
-            if !alive && rt.app.bar.take().is_some() {
-                eprintln!("niri-vu: the bar is gone");
+            if !alive && !lost.get() {
+                lost.set(true);
+                main_loop.quit();
             }
         })
     });
@@ -399,6 +404,9 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     rt.app.source.shutdown();
     if lost_pipewire.get() {
         return Err("lost the connection to PipeWire".into());
+    }
+    if lost_wayland.get() {
+        return Err("lost the Wayland connection of the bar".into());
     }
     if rt.app.border.failed {
         return Err("lost the connection to niri".into());

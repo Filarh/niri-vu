@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use niri_ipc::state::{EventStreamStatePart as _, WindowsState};
 use niri_ipc::Event;
@@ -80,8 +80,13 @@ enum Output {
         pending: Vec<u8>,
         /// Requests niri hasn't replied to yet.
         in_flight: usize,
+        /// Since when requests have been waiting for a reply.
+        waiting_since: Option<Instant>,
     },
 }
+
+/// How long niri may leave requests unanswered before the connection counts as broken.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct NiriBorder {
     output: Output,
@@ -110,6 +115,7 @@ impl NiriBorder {
                 socket,
                 pending: Vec::with_capacity(64 * 1024),
                 in_flight: 0,
+                waiting_since: None,
             },
             windows: HashMap::new(),
             failed: false,
@@ -123,9 +129,17 @@ impl NiriBorder {
 
     /// Takes replies read from the socket: one line each.
     pub fn on_replies(&mut self, bytes: &[u8]) {
-        if let Output::Ipc { in_flight, .. } = &mut self.output {
+        if let Output::Ipc {
+            in_flight,
+            waiting_since,
+            ..
+        } = &mut self.output
+        {
             let replies = bytes.iter().filter(|&&b| b == b'\n').count();
             *in_flight = in_flight.saturating_sub(replies);
+            if *in_flight == 0 {
+                *waiting_since = None;
+            }
         }
         if !self.reported && bytes.windows(5).any(|w| w == b"\"Err\"") {
             self.reported = true;
@@ -188,11 +202,25 @@ impl BorderSink for NiriBorder {
     fn ready(&mut self) -> bool {
         // Only queue new frames once niri has handled the previous ones: the latency stays at one
         // round trip even when niri handles fewer updates than we could send.
-        self.write_pending()
-            && match &self.output {
-                Output::DryRun => true,
-                Output::Ipc { in_flight, .. } => *in_flight == 0,
+        let written = self.write_pending();
+        let answered = match &self.output {
+            Output::DryRun => true,
+            Output::Ipc {
+                in_flight,
+                waiting_since,
+                ..
+            } => {
+                if waiting_since.is_some_and(|since| since.elapsed() > REPLY_TIMEOUT) {
+                    if !self.failed {
+                        eprintln!("niri-vu: niri hasn't replied for {REPLY_TIMEOUT:?}");
+                        self.failed = true;
+                    }
+                    return false;
+                }
+                *in_flight == 0
             }
+        };
+        written && answered
     }
 
     fn perimeter(&self, window: u64) -> Option<f64> {
@@ -214,11 +242,15 @@ impl BorderSink for NiriBorder {
                 );
             }
             Output::Ipc {
-                pending, in_flight, ..
+                pending,
+                in_flight,
+                waiting_since,
+                ..
             } => {
                 // Written by hand into the reused buffer: no allocation per frame.
                 let _ = write_request(pending, window, frame);
                 *in_flight += 1;
+                waiting_since.get_or_insert_with(Instant::now);
             }
         }
     }
