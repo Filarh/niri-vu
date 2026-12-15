@@ -1,17 +1,15 @@
-//! Spectrum analysis of a monitored stream, on the PipeWire data thread.
+//! Spectrum analysis: a pure function of the samples fed in.
 //!
 //! Every hop of samples, each channel's latest window goes through a real FFT and its power is
-//! summed into a few log-spaced bands. The data thread publishes the highest band amplitudes
-//! through atomics; the main loop reads and resets them once per tick. Everything is allocated
-//! up front, so the data thread never allocates.
+//! summed into a few log-spaced bands. Everything is allocated up front, so feeding samples never
+//! allocates, which lets it run on an audio thread.
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 
-/// Sample rate the monitors ask for.
+/// Sample rate the analysis expects.
 pub const RATE: u32 = 48_000;
 
 /// Bands per channel, from bass to highs.
@@ -19,6 +17,9 @@ pub const BANDS: usize = 12;
 
 /// Channels analyzed: left and right.
 pub const CHANNELS: usize = 2;
+
+/// All bands: the left channel's from bass to highs, then the right channel's.
+pub const ALL: usize = BANDS * CHANNELS;
 
 /// FFT window length: 21 ms at 48 kHz.
 const FFT_LEN: usize = 1024;
@@ -30,25 +31,8 @@ const HOP: usize = 512;
 const LOWEST: f32 = 40.;
 const HIGHEST: f32 = 16_000.;
 
-/// Band amplitudes shared between the data thread and the main loop.
-pub struct Bands {
-    /// Highest amplitude of each band since the last read, as `f32` bits: left channel bands from
-    /// bass to highs, then right channel bands.
-    amplitudes: [AtomicU32; BANDS * CHANNELS],
-}
-
-impl Bands {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            amplitudes: std::array::from_fn(|_| AtomicU32::new(0)),
-        })
-    }
-
-    /// Takes the highest amplitudes since the last call. An amplitude of 1 is a full-scale sine.
-    pub fn take(&self) -> [f32; BANDS * CHANNELS] {
-        std::array::from_fn(|i| f32::from_bits(self.amplitudes[i].swap(0, Ordering::Relaxed)))
-    }
-}
+/// Band amplitudes: 1 is a full-scale sine.
+pub type Amplitudes = [f32; ALL];
 
 pub struct Analyzer {
     fft: Arc<dyn RealToComplex<f32>>,
@@ -61,11 +45,17 @@ pub struct Analyzer {
     scratch: Vec<Complex<f32>>,
     /// FFT bin ranges of the bands.
     ranges: [(usize, usize); BANDS],
-    bands: Arc<Bands>,
+    amplitudes: Amplitudes,
+}
+
+impl Default for Analyzer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Analyzer {
-    pub fn new(bands: Arc<Bands>) -> Self {
+    pub fn new() -> Self {
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT_LEN);
         let input = fft.make_input_vec();
         let output = fft.make_output_vec();
@@ -102,12 +92,13 @@ impl Analyzer {
             output,
             scratch,
             ranges,
-            bands,
+            amplitudes: [0.; ALL],
         }
     }
 
-    /// Feeds interleaved stereo samples.
-    pub fn push(&mut self, samples: &[f32]) {
+    /// Feeds interleaved stereo samples, calling `on_bands` with the band amplitudes of every
+    /// analysis they complete.
+    pub fn push(&mut self, samples: &[f32], mut on_bands: impl FnMut(&Amplitudes)) {
         for frame in samples.chunks_exact(CHANNELS) {
             for (history, sample) in self.history.iter_mut().zip(frame) {
                 history[self.write] = *sample;
@@ -116,12 +107,14 @@ impl Analyzer {
             self.pending += 1;
             if self.pending >= HOP {
                 self.pending = 0;
-                self.analyze();
+                if self.analyze() {
+                    on_bands(&self.amplitudes);
+                }
             }
         }
     }
 
-    fn analyze(&mut self) {
+    fn analyze(&mut self) -> bool {
         // A full-scale sine has a peak bin of N/4 with a Hann window, whose main lobe holds 1.5
         // times the power of that bin.
         let norm = 1. / (1.5 * (FFT_LEN as f32 / 4.).powi(2));
@@ -137,18 +130,39 @@ impl Analyzer {
                 .process_with_scratch(&mut self.input, &mut self.output, &mut self.scratch)
                 .is_err()
             {
-                return;
+                return false;
             }
 
             for (band, (start, end)) in self.ranges.iter().enumerate() {
                 let power: f32 = self.output[*start..*end].iter().map(|c| c.norm_sqr()).sum();
-                let amplitude = (power * norm).sqrt();
-                // Bits of non-negative floats order like the floats themselves.
-                self.bands.amplitudes[channel * BANDS + band]
-                    .fetch_max(amplitude.to_bits(), Ordering::Relaxed);
+                self.amplitudes[channel * BANDS + band] = (power * norm).sqrt();
             }
         }
+        true
     }
+}
+
+/// Maps a peak sample value to a level in [0, 1] on a dB scale from `floor_db` to 0 dBFS.
+pub fn peak_to_level(peak: f32, floor_db: f64) -> f64 {
+    if peak.is_nan() || peak <= 0. {
+        return 0.;
+    }
+    let db = 20. * f64::from(peak).log10();
+    ((db - floor_db) / -floor_db).clamp(0., 1.)
+}
+
+/// Maps a band amplitude to a level in [0, 1] on a dB scale. Bands hold less than the whole
+/// signal, so their scale sits lower than the peak level's, and the higher bands, which carry
+/// less energy in most music, get a little boost.
+pub fn band_to_level(amplitude: f32, band: usize, floor_db: f64) -> f64 {
+    if amplitude.is_nan() || amplitude <= 0. {
+        return 0.;
+    }
+    let tilt = 1.5 * ((band % BANDS) as f64 - 4.).max(0.);
+    let db = 20. * f64::from(amplitude).log10() + tilt;
+    let floor = floor_db - 5.;
+    let top = -10.;
+    ((db - floor) / (top - floor)).clamp(0., 1.)
 }
 
 #[cfg(test)]
@@ -165,52 +179,74 @@ mod tests {
             .collect()
     }
 
+    /// The loudest amplitudes seen while feeding samples.
+    fn loudest(analyzer: &mut Analyzer, samples: &[f32]) -> Amplitudes {
+        let mut max = [0f32; ALL];
+        analyzer.push(samples, |bands| {
+            for (m, b) in max.iter_mut().zip(bands) {
+                *m = m.max(*b);
+            }
+        });
+        max
+    }
+
+    fn argmax(a: &[f32]) -> usize {
+        a.iter()
+            .enumerate()
+            .max_by(|x, y| x.1.total_cmp(y.1))
+            .unwrap()
+            .0
+    }
+
     #[test]
     fn full_scale_sine_reads_about_one_in_its_band() {
-        let bands = Bands::new();
-        let mut analyzer = Analyzer::new(bands.clone());
-        analyzer.push(&sine(1000., 1., 4096));
-        let amplitudes = bands.take();
+        let mut analyzer = Analyzer::new();
+        let amplitudes = loudest(&mut analyzer, &sine(1000., 1., 4096));
 
-        let (loudest, amplitude) = amplitudes[..BANDS]
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap();
-        let (start, end) = analyzer.ranges[loudest];
+        let band = argmax(&amplitudes[..BANDS]);
+        let (start, end) = analyzer.ranges[band];
         let bin = RATE as f32 / FFT_LEN as f32;
         assert!((start as f32 * bin..end as f32 * bin).contains(&1000.));
-        assert!((0.8..1.2).contains(amplitude), "{amplitude}");
+        assert!(
+            (0.8..1.2).contains(&amplitudes[band]),
+            "{}",
+            amplitudes[band]
+        );
         // Both channels carry the same sine.
-        assert_eq!(amplitudes[loudest], amplitudes[BANDS + loudest]);
+        assert_eq!(amplitudes[band], amplitudes[BANDS + band]);
     }
 
     #[test]
     fn bass_and_highs_land_in_the_outer_bands() {
-        let bands = Bands::new();
-        let mut analyzer = Analyzer::new(bands.clone());
-        analyzer.push(&sine(60., 0.5, 4096));
-        let low = bands.take();
-        analyzer.push(&sine(12_000., 0.5, 4096));
-        let high = bands.take();
-
-        let loudest = |a: &[f32]| {
-            a.iter()
-                .enumerate()
-                .max_by(|x, y| x.1.total_cmp(y.1))
-                .unwrap()
-                .0
-        };
-        assert!(loudest(&low[..BANDS]) <= 1);
-        assert!(loudest(&high[..BANDS]) >= BANDS - 2);
+        let mut analyzer = Analyzer::new();
+        let low = loudest(&mut analyzer, &sine(60., 0.5, 4096));
+        let high = loudest(&mut analyzer, &sine(12_000., 0.5, 4096));
+        assert!(argmax(&low[..BANDS]) <= 1);
+        assert!(argmax(&high[..BANDS]) >= BANDS - 2);
     }
 
     #[test]
     fn bands_are_contiguous() {
-        let analyzer = Analyzer::new(Bands::new());
+        let analyzer = Analyzer::new();
         for pair in analyzer.ranges.windows(2) {
             assert_eq!(pair[0].1, pair[1].0);
             assert!(pair[0].0 < pair[0].1);
         }
+    }
+
+    #[test]
+    fn silence_reads_zero() {
+        let mut analyzer = Analyzer::new();
+        let amplitudes = loudest(&mut analyzer, &vec![0.; 8192]);
+        assert!(amplitudes.iter().all(|a| *a == 0.));
+    }
+
+    #[test]
+    fn levels_follow_the_db_scale() {
+        assert_eq!(peak_to_level(1., -45.), 1.);
+        assert!((peak_to_level(10f32.powf(-13. / 20.), -45.) - 32. / 45.).abs() < 1e-3);
+        assert_eq!(peak_to_level(0., -45.), 0.);
+        assert_eq!(band_to_level(0., 0, -45.), 0.);
+        assert!(band_to_level(1., 0, -45.) >= 1.);
     }
 }
