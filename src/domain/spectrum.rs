@@ -46,6 +46,9 @@ pub struct Analyzer {
     /// FFT bin ranges of the bands.
     ranges: [(usize, usize); BANDS],
     amplitudes: Amplitudes,
+    /// Samples of digital silence in a row: once the whole window is silent, there is nothing to
+    /// analyze until sound comes back.
+    silent_run: usize,
 }
 
 impl Default for Analyzer {
@@ -93,12 +96,23 @@ impl Analyzer {
             scratch,
             ranges,
             amplitudes: [0.; ALL],
+            silent_run: 0,
         }
     }
 
     /// Feeds interleaved stereo samples, calling `on_bands` with the band amplitudes of every
     /// analysis they complete.
     pub fn push(&mut self, samples: &[f32], mut on_bands: impl FnMut(&Amplitudes)) {
+        // Paused players often keep sending zeros: skip them once the window is all zeros.
+        if samples.iter().all(|s| *s == 0.) {
+            if self.silent_run >= FFT_LEN {
+                return;
+            }
+            self.silent_run += samples.len() / CHANNELS;
+        } else {
+            self.silent_run = 0;
+        }
+
         for frame in samples.chunks_exact(CHANNELS) {
             for (history, sample) in self.history.iter_mut().zip(frame) {
                 history[self.write] = *sample;
@@ -239,6 +253,22 @@ mod tests {
         let mut analyzer = Analyzer::new();
         let amplitudes = loudest(&mut analyzer, &vec![0.; 8192]);
         assert!(amplitudes.iter().all(|a| *a == 0.));
+    }
+
+    #[test]
+    fn digital_silence_stops_analyzing_once_the_window_is_clear() {
+        let mut analyzer = Analyzer::new();
+        loudest(&mut analyzer, &sine(1000., 0.5, 4096));
+        let mut analyses = 0;
+        // The first window's worth of zeros still flushes the sound out.
+        analyzer.push(&vec![0.; FFT_LEN * CHANNELS], |_| analyses += 1);
+        assert!(analyses > 0);
+        let mut later = 0;
+        analyzer.push(&vec![0.; 8 * FFT_LEN * CHANNELS], |_| later += 1);
+        assert_eq!(later, 0);
+        // Sound comes back.
+        let back = loudest(&mut analyzer, &sine(1000., 0.5, 4096));
+        assert!(back.iter().any(|a| *a > 0.1));
     }
 
     #[test]

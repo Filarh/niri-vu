@@ -59,6 +59,8 @@ Ink blots behind a top bar, from the same analysis (off unless --bar is given):
       --bar-margin-x <PX>   Left and right margins of the bar [default: 8]
       --bar-radius <PX>     Corner radius of the bar [default: 17]
       --bar-alpha <A>       Opacity of the ink [default: 0.8]
+      --bar-fps <FPS>       Most frames per second; each one makes the compositor redo the bar's
+                            background effect over the ink [default: 30]
       --bar-colors <FILE>   GTK CSS with @define-color primary, primary_container and tertiary
                             [default: ~/.config/ironbar/colors.css]
   -h, --help            Print help
@@ -134,6 +136,7 @@ fn parse_args() -> Options {
         margin_x: 8,
         radius: 17.,
         alpha: 0.8,
+        fps: 30.,
         colors: env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default()
@@ -170,6 +173,7 @@ fn parse_args() -> Options {
             }
             "--bar-radius" => bar_opts.radius = number(&mut args, "--bar-radius", 0., 1000.) as f32,
             "--bar-alpha" => bar_opts.alpha = number(&mut args, "--bar-alpha", 0., 1.) as f32,
+            "--bar-fps" => bar_opts.fps = number(&mut args, "--bar-fps", 1., 240.),
             "--bar-colors" => match args.next() {
                 Some(path) => bar_opts.colors = path.into(),
                 None => {

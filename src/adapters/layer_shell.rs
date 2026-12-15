@@ -12,6 +12,7 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
@@ -38,6 +39,9 @@ pub struct BarOptions {
     pub radius: f32,
     /// Opacity of the ink.
     pub alpha: f32,
+    /// Most frames per second. Every frame makes the compositor redo the bar's background effect
+    /// (such as niri's oil paint) over the ink, so this is mostly the compositor's cost.
+    pub fps: f64,
     /// GTK CSS file with `@define-color` lines for primary, primary_container and tertiary.
     pub colors: PathBuf,
 }
@@ -61,8 +65,9 @@ struct Surface {
     frame_pending: bool,
     /// The latest frame, waiting to be drawn.
     latest: Option<BarFrame>,
-    /// The last frame drawn.
+    /// The last frame drawn, and when.
     drawn: BarFrame,
+    drawn_at: Option<Instant>,
     closed: bool,
     ink: Ink,
     opts: BarOptions,
@@ -127,6 +132,7 @@ impl LayerShellBar {
             frame_pending: false,
             latest: None,
             drawn: BarFrame::DRY,
+            drawn_at: None,
             closed: false,
             ink: Ink::new(Palette::load(&opts.colors)),
             opts,
@@ -193,6 +199,15 @@ impl Surface {
         if lw == 0 || lh == 0 || self.closed {
             return;
         }
+        if self.latest.is_none() {
+            return;
+        }
+        // Keep to the frame rate; the latest frame waits for a later tick.
+        let interval = Duration::from_secs_f64(1. / self.opts.fps);
+        let dry = self.latest.as_ref().is_some_and(BarFrame::is_dry);
+        if !dry && self.drawn_at.is_some_and(|at| at.elapsed() < interval) {
+            return;
+        }
         let Some(frame) = self.latest.take() else {
             return;
         };
@@ -242,6 +257,7 @@ impl Surface {
         }
         self.wl_surface.commit();
         self.drawn = frame;
+        self.drawn_at = Some(Instant::now());
     }
 }
 
