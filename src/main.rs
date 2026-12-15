@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs, process};
 
+mod analysis;
+
 use niri_ipc::state::{EventStreamStatePart as _, WindowsState};
 use niri_ipc::{Event, Request};
 use pipewire as pw;
@@ -68,6 +70,31 @@ const SILENCE: f64 = 0.005;
 /// How long the level of the last buffer holds when no new buffer arrived, in seconds. The audio
 /// quantum can be longer than a tick, which must not read as silence.
 const BUFFER_HOLD: f64 = 0.2;
+
+/// Release time constant of the band envelopes that shape the glow, in seconds.
+const BAND_RELEASE: f64 = 0.12;
+
+/// Time constant of the slower band envelopes that onsets stand out from, in seconds.
+const BAND_SLOW: f64 = 0.2;
+
+/// How far a band must jump above its slow envelope to burst an ink spike.
+const ONSET: f64 = 0.12;
+
+/// Shortest time between two spikes of the same band, in seconds.
+const SPIKE_GAP: f64 = 0.11;
+
+/// How long a spike lives, and how long it takes to shoot out, in seconds.
+const SPIKE_LIFE: f64 = 0.45;
+const SPIKE_GROW: f64 = 0.06;
+
+/// Most spikes alive at once on a window, as many as niri draws.
+const MAX_SPIKES: usize = 8;
+
+/// Glow width values along the window outline sent to niri.
+const PROFILE_LEN: usize = ALL_BANDS;
+
+/// All analyzed bands: left channel bass to highs, then right channel.
+const ALL_BANDS: usize = analysis::BANDS * analysis::CHANNELS;
 
 /// Acceleration of a falling peak mark, in levels per second squared.
 const PEAK_GRAVITY: f64 = 4.;
@@ -120,7 +147,11 @@ struct Monitor {
     fresh: Arc<AtomicBool>,
     /// Level measured from the last buffers, and the ticks since they arrived.
     last: Cell<(f64, u32)>,
-    _listener: StreamListener<()>,
+    /// Band amplitudes published by the analyzer on the data thread.
+    bands: Arc<analysis::Bands>,
+    /// Band levels measured from the last buffers.
+    last_bands: Cell<[f64; ALL_BANDS]>,
+    _listener: StreamListener<analysis::Analyzer>,
     stream: StreamRc,
 }
 
@@ -155,7 +186,6 @@ struct PwClient {
 }
 
 /// Ballistics of the level shown on one window.
-#[derive(Default)]
 struct WindowLevel {
     /// Smoothed level.
     level: f64,
@@ -165,8 +195,79 @@ struct WindowLevel {
     hold: u32,
     /// Falling speed of the peak, in levels per second.
     peak_speed: f64,
+    /// Fast band envelopes, which shape the glow.
+    fast: [f64; ALL_BANDS],
+    /// Slow band envelopes, which onsets stand out from.
+    slow: [f64; ALL_BANDS],
+    /// When each band last burst a spike.
+    last_spike: [f64; ALL_BANDS],
+    spikes: Vec<Spike>,
     /// Last level and peak sent to niri.
     sent: (f64, f64),
+    /// Last glow profile sent to niri.
+    sent_profile: [f64; PROFILE_LEN],
+}
+
+impl Default for WindowLevel {
+    fn default() -> Self {
+        Self {
+            level: 0.,
+            peak: 0.,
+            hold: 0,
+            peak_speed: 0.,
+            fast: [0.; ALL_BANDS],
+            slow: [0.; ALL_BANDS],
+            last_spike: [f64::NEG_INFINITY; ALL_BANDS],
+            spikes: Vec::new(),
+            sent: (0., 0.),
+            sent_profile: [0.; PROFILE_LEN],
+        }
+    }
+}
+
+/// An ink spike bursting out of a window's glow on an onset.
+struct Spike {
+    /// Position along the window outline, like niri's profile.
+    position: f64,
+    /// When it burst, in seconds of ticking.
+    born: f64,
+    length: f64,
+    width: f64,
+}
+
+impl Spike {
+    /// Its shape at a time: it shoots out, then fades and thins.
+    fn shape(&self, time: f64) -> SpikeShape {
+        let age = time - self.born;
+        let grow = (age / SPIKE_GROW).min(1.);
+        let grow = 1. - (1. - grow).powi(3);
+        let fade = ((age - SPIKE_GROW).max(0.) / (SPIKE_LIFE - SPIKE_GROW)).min(1.);
+        let round = |x: f64| (x * 100.).round() / 100.;
+        SpikeShape {
+            position: (self.position * 10_000.).round() / 10_000.,
+            length: round(self.length * grow),
+            width: round(self.width * (1. - 0.5 * age / SPIKE_LIFE)),
+            alpha: round(0.95 * (1. - fade).powf(1.5)),
+        }
+    }
+}
+
+/// An update for niri.
+struct Update {
+    window: u64,
+    level: f64,
+    peak: f64,
+    profile: Vec<f64>,
+    spikes: Vec<SpikeShape>,
+}
+
+/// A spike as niri takes it.
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+struct SpikeShape {
+    position: f64,
+    length: f64,
+    width: f64,
+    alpha: f64,
 }
 
 struct State {
@@ -183,6 +284,12 @@ struct State {
     attack: f64,
     release: f64,
     hold_ticks: u32,
+    band_release: f64,
+    band_slow: f64,
+    /// Seconds of ticking, for spike animation.
+    time: f64,
+    /// State of a small random generator that scatters spikes a little.
+    rng: u64,
     streams: HashMap<u32, PlaybackStream>,
     clients: HashMap<u32, PwClient>,
     /// The registry and its listener; replaced on a resync.
@@ -303,6 +410,10 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         attack: smoothing_coefficient(dt, opts.attack_ms),
         release: smoothing_coefficient(dt, opts.release_ms),
         hold_ticks: (opts.hold_ms / 1000. * opts.rate).round() as u32,
+        band_release: smoothing_coefficient(dt, BAND_RELEASE * 1000.),
+        band_slow: smoothing_coefficient(dt, BAND_SLOW * 1000.),
+        time: 0.,
+        rng: 0x9e37_79b9_7f4a_7c15,
         opts,
         main_loop,
         core: core.clone(),
@@ -818,7 +929,13 @@ impl State {
                 .remove(&window)
                 .is_some_and(|level| level.sent != (0., 0.))
             {
-                self.send(window, 0., 0.);
+                self.send(Update {
+                    window,
+                    level: 0.,
+                    peak: 0.,
+                    profile: Vec::new(),
+                    spikes: Vec::new(),
+                });
             }
         }
     }
@@ -851,27 +968,41 @@ impl State {
 
     fn tick(&mut self) {
         let dt = 1. / self.opts.rate;
-        let mut targets: HashMap<u64, f64> = HashMap::new();
+        self.time += dt;
+
+        // Targets of every playing window: its level and band levels, the loudest of its streams.
+        let mut targets: HashMap<u64, (f64, [f64; ALL_BANDS])> = HashMap::new();
         for stream in self.streams.values() {
             let Some(monitor) = &stream.monitor else {
                 continue;
             };
             let (mut level, mut age) = monitor.last.get();
+            let mut bands = monitor.last_bands.get();
             if monitor.fresh.swap(false, Ordering::Relaxed) {
                 let peak = f32::from_bits(monitor.peak.swap(0, Ordering::Relaxed));
                 level = peak_to_level(peak, self.opts.floor_db);
+                let amplitudes = monitor.bands.take();
+                bands = std::array::from_fn(|i| {
+                    band_to_level(amplitudes[i], i % analysis::BANDS, self.opts.floor_db)
+                });
                 age = 0;
             } else {
-                // No buffer this tick: keep the last level for a little while.
+                // No buffer this tick: keep the last levels for a little while.
                 age = age.saturating_add(1);
                 if f64::from(age) * dt > BUFFER_HOLD {
                     level = 0.;
+                    bands = [0.; ALL_BANDS];
                 }
             }
             monitor.last.set((level, age));
+            monitor.last_bands.set(bands);
+
             for window in &stream.windows {
-                let target = targets.entry(*window).or_default();
-                *target = target.max(level);
+                let target = targets.entry(*window).or_insert((0., [0.; ALL_BANDS]));
+                target.0 = target.0.max(level);
+                for (t, b) in target.1.iter_mut().zip(bands) {
+                    *t = t.max(b);
+                }
                 if level > 0. {
                     self.levels.entry(*window).or_default();
                 }
@@ -884,26 +1015,33 @@ impl State {
         let can_send = self.flush() && self.in_flight == 0;
 
         let show_peak = self.hold_ticks > 0;
+        let time = self.time;
         let mut updates = Vec::new();
         let windows = &self.niri_windows.windows;
+        let rng = &mut self.rng;
+        let (attack, release, hold_ticks) = (self.attack, self.release, self.hold_ticks);
+        let (band_release, band_slow) = (self.band_release, self.band_slow);
         self.levels.retain(|window, level| {
             if !windows.contains_key(window) {
                 return false;
             }
 
             // Windows that stopped playing decay towards 0.
-            let target = targets.get(window).copied().unwrap_or(0.);
+            let (target, bands) = targets
+                .get(window)
+                .copied()
+                .unwrap_or((0., [0.; ALL_BANDS]));
 
             let coefficient = if target > level.level {
-                self.attack
+                attack
             } else {
-                self.release
+                release
             };
             level.level += (target - level.level) * coefficient;
 
             if level.level >= level.peak {
                 level.peak = level.level;
-                level.hold = self.hold_ticks;
+                level.hold = hold_ticks;
                 level.peak_speed = 0.;
             } else if level.hold > 0 {
                 level.hold -= 1;
@@ -912,32 +1050,88 @@ impl State {
                 level.peak = (level.peak - level.peak_speed * dt).max(level.level);
             }
 
-            let silent = level.level < SILENCE && (!show_peak || level.peak < SILENCE);
+            // Bands: instant attack, quick release; onsets burst spikes out of their stretch.
+            for band in 0..ALL_BANDS {
+                let target = bands[band];
+                let fast = &mut level.fast[band];
+                if target >= *fast {
+                    *fast = target;
+                } else {
+                    *fast += (target - *fast) * band_release;
+                }
+                let onset = *fast - level.slow[band];
+                level.slow[band] += (*fast - level.slow[band]) * band_slow;
+
+                if onset > ONSET && time - level.last_spike[band] > SPIKE_GAP {
+                    level.last_spike[band] = time;
+                    let strength = (0.5 * ((onset - ONSET) / 0.35).min(1.) + 0.5 * *fast).min(1.);
+                    if level.spikes.len() >= MAX_SPIKES {
+                        level.spikes.remove(0);
+                    }
+                    let jitter = (next_random(rng) - 0.5) * 0.016;
+                    level.spikes.push(Spike {
+                        position: (band_position(band) + jitter).rem_euclid(1.),
+                        born: time,
+                        length: 14. + 38. * strength,
+                        width: 2. + 3.5 * strength,
+                    });
+                }
+            }
+            level.spikes.retain(|spike| time - spike.born < SPIKE_LIFE);
+
+            let profile = glow_profile(&level.fast);
+            let spikes: Vec<SpikeShape> = level.spikes.iter().map(|s| s.shape(time)).collect();
+            let widest = profile.iter().copied().fold(0., f64::max);
+
+            let silent = level.level < SILENCE
+                && (!show_peak || level.peak < SILENCE)
+                && widest < SILENCE
+                && spikes.is_empty();
+            let round = |x: f64| (x * 1000.).round() / 1000.;
             let value = if silent {
                 (0., 0.)
             } else {
-                let round = |x: f64| (x * 1000.).round() / 1000.;
+                // The level gates the meter in niri, so it stays on while anything shows.
+                let gate = if spikes.is_empty() { 0. } else { 0.01 };
                 (
-                    round(level.level),
+                    round(level.level.max(widest).max(gate)),
                     if show_peak { round(level.peak) } else { 0. },
                 )
             };
+            let profile = if silent {
+                [0.; PROFILE_LEN]
+            } else {
+                profile.map(round)
+            };
 
             let (sent_level, sent_peak) = level.sent;
+            let profile_changed = profile
+                .iter()
+                .zip(&level.sent_profile)
+                .any(|(a, b)| (a - b).abs() >= LEVEL_STEP);
             let changed = (value.0 - sent_level).abs() >= LEVEL_STEP
                 || (value.1 - sent_peak).abs() >= LEVEL_STEP
+                || profile_changed
+                || !spikes.is_empty()
                 || (silent && level.sent != (0., 0.));
             if changed && can_send {
                 level.sent = value;
-                updates.push((*window, value));
+                level.sent_profile = profile;
+                updates.push(Update {
+                    window: *window,
+                    level: value.0,
+                    peak: value.1,
+                    profile: if silent { Vec::new() } else { profile.to_vec() },
+                    spikes,
+                });
             }
 
             // Keep silent windows until their 0 is sent.
             !silent || level.sent != (0., 0.)
         });
 
-        for (window, (level, peak)) in updates {
-            self.send(window, level, peak);
+        for update in updates {
+            self.send(update);
         }
         self.flush();
 
@@ -949,7 +1143,14 @@ impl State {
     }
 
     /// Queues a level update; `flush()` sends it.
-    fn send(&mut self, window: u64, level: f64, peak: f64) {
+    fn send(&mut self, update: Update) {
+        let Update {
+            window,
+            level,
+            peak,
+            profile,
+            spikes,
+        } = update;
         match &mut self.output {
             Output::DryRun => {
                 let app_id = self
@@ -958,12 +1159,25 @@ impl State {
                     .get(&window)
                     .and_then(|w| w.app_id.as_deref())
                     .unwrap_or_default();
-                println!("window {window} ({app_id}) level {level:.3} peak {peak:.3}");
+                let bars: String = profile
+                    .iter()
+                    .map(|v| [' ', '.', ':', '-', '=', '+', '*', '#'][(v * 7.).round() as usize])
+                    .collect();
+                println!(
+                    "window {window} ({app_id}) level {level:.3} peak {peak:.3} [{bars}] spikes {}",
+                    spikes.len()
+                );
             }
             Output::Niri { pending, .. } => {
                 let request = serde_json::json!({
                     "Action": {
-                        "SetWindowBorderLevel": { "id": window, "level": level, "peak": peak }
+                        "SetWindowBorderLevel": {
+                            "id": window,
+                            "level": level,
+                            "peak": peak,
+                            "profile": profile,
+                            "spikes": spikes,
+                        }
                     }
                 });
                 serde_json::to_writer(&mut *pending, &request).unwrap();
@@ -1015,6 +1229,18 @@ impl State {
     }
 }
 
+/// Views native-endian `f32` sample bytes as samples. PipeWire maps buffers aligned; a misaligned
+/// one, which would shift the channels, yields no samples.
+fn bytemuck_f32(bytes: &[u8]) -> &[f32] {
+    // SAFETY: every bit pattern is a valid f32, and align_to only yields aligned whole samples.
+    let (head, samples, _) = unsafe { bytes.align_to::<f32>() };
+    if head.is_empty() {
+        samples
+    } else {
+        &[]
+    }
+}
+
 /// Connects a passive monitor stream to the output of the playback stream `target`.
 fn create_monitor(
     core: &pw::core::CoreRc,
@@ -1035,7 +1261,6 @@ fn create_monitor(
         // Don't keep the graph running and don't add latency to the stream.
         "node.passive" => "true",
         "stream.monitor" => "true",
-        "stream.dont-remix" => "true",
     };
     let stream = StreamRc::new(core.clone(), "niri-vu", props)?;
 
@@ -1043,10 +1268,12 @@ fn create_monitor(
     let peak_rt = peak.clone();
     let fresh = Arc::new(AtomicBool::new(false));
     let fresh_rt = fresh.clone();
-    // Runs on the PipeWire data thread, so it only touches the atomic.
+    let bands = analysis::Bands::new();
+    // Runs on the PipeWire data thread, so it only touches atomics and the analyzer, which
+    // doesn't allocate.
     let listener = stream
-        .add_local_listener_with_user_data(())
-        .process(move |stream, _| {
+        .add_local_listener_with_user_data(analysis::Analyzer::new(bands.clone()))
+        .process(move |stream, analyzer| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
@@ -1058,10 +1285,11 @@ fn create_monitor(
                 let Some(bytes) = data.data() else { continue };
                 let end = offset.saturating_add(size).min(bytes.len());
                 let start = offset.min(end);
-                for sample in bytes[start..end].chunks_exact(4) {
-                    let sample = f32::from_ne_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                let samples: &[f32] = bytemuck_f32(&bytes[start..end]);
+                for sample in samples {
                     max = max.max(sample.abs());
                 }
+                analyzer.push(samples);
             }
             // Bits of non-negative floats order like the floats themselves.
             peak_rt.fetch_max(max.to_bits(), Ordering::Relaxed);
@@ -1070,9 +1298,11 @@ fn create_monitor(
         })
         .register()?;
 
-    // Native rate and channels, as 32-bit floats.
+    // Stereo at a fixed rate, as 32-bit floats, for the analyzer.
     let mut audio_info = spa::param::audio::AudioInfoRaw::new();
     audio_info.set_format(spa::param::audio::AudioFormat::F32LE);
+    audio_info.set_rate(analysis::RATE);
+    audio_info.set_channels(analysis::CHANNELS as u32);
     let format = spa::pod::Object {
         type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
         id: spa::param::ParamType::EnumFormat.as_raw(),
@@ -1101,6 +1331,8 @@ fn create_monitor(
         peak,
         fresh,
         last: Cell::new((0., 0)),
+        bands,
+        last_bands: Cell::new([0.; ALL_BANDS]),
         _listener: listener,
         stream,
     })
@@ -1120,6 +1352,56 @@ fn peak_to_level(peak: f32, floor_db: f64) -> f64 {
     }
     let db = 20. * f64::from(peak).log10();
     ((db - floor_db) / -floor_db).clamp(0., 1.)
+}
+
+/// Maps a band amplitude to a level in [0, 1] on a dB scale. Bands hold less than the whole
+/// signal, so their scale sits 15 dB lower than the peak level's, and the higher bands, which
+/// carry less energy in most music, get a little boost.
+fn band_to_level(amplitude: f32, band: usize, floor_db: f64) -> f64 {
+    if amplitude.is_nan() || amplitude <= 0. {
+        return 0.;
+    }
+    let tilt = 1.5 * (band as f64 - 4.).max(0.);
+    let db = 20. * f64::from(amplitude).log10() + tilt;
+    let floor = floor_db - 15.;
+    let top = -6.;
+    ((db - floor) / (top - floor)).clamp(0., 1.)
+}
+
+/// Position of a band's stretch along the window outline: the spectrum wraps around the window
+/// with the bass at the bottom and the highs at the top, the left channel on the left side and
+/// the right channel on the right side.
+fn band_position(band: usize) -> f64 {
+    let along = (band % analysis::BANDS) as f64 + 0.5;
+    let half = 0.5 * along / analysis::BANDS as f64;
+    if band < analysis::BANDS {
+        half
+    } else {
+        1. - half
+    }
+}
+
+/// The glow width for equal stretches of the outline, from the bottom center clockwise: one
+/// stretch per band, laid out like `band_position()`.
+fn glow_profile(fast: &[f64; ALL_BANDS]) -> [f64; PROFILE_LEN] {
+    let n = analysis::BANDS;
+    std::array::from_fn(|k| {
+        if k < n {
+            // Left channel, bass to highs.
+            fast[k]
+        } else {
+            // Right channel, highs back down to bass.
+            fast[n + (PROFILE_LEN - 1 - k)]
+        }
+    })
+}
+
+/// A random number in [0, 1), from a xorshift generator.
+fn next_random(state: &mut u64) -> f64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// Coefficient of a one-pole smoother running every `dt` seconds.
@@ -1187,5 +1469,54 @@ fn resolve_namespaced_pid(pid: u32, binary: Option<&str>) -> Vec<u32> {
         vec![pid]
     } else {
         candidates.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spectrum_wraps_bass_at_the_bottom_and_highs_at_the_top() {
+        let n = analysis::BANDS;
+        // Left channel: bottom center up the left side to the top center.
+        assert!(band_position(0) < 0.03);
+        assert!((band_position(n - 1) - 0.5).abs() < 0.03);
+        assert!(band_position(0) < band_position(n / 2));
+        assert!(band_position(n / 2) < band_position(n - 1));
+        // Right channel: mirrored on the right side.
+        assert!(band_position(n) > 0.97);
+        assert!((band_position(2 * n - 1) - 0.5).abs() < 0.03);
+    }
+
+    #[test]
+    fn glow_profile_swells_only_where_its_band_is() {
+        let mut fast = [0.; ALL_BANDS];
+        // Left channel bass only.
+        fast[0] = 1.;
+        let profile = glow_profile(&fast);
+        assert_eq!(profile[0], 1., "{profile:?}");
+        assert!(profile[1..].iter().all(|v| *v == 0.), "{profile:?}");
+
+        // Right channel highs: just right of the top center.
+        let mut fast = [0.; ALL_BANDS];
+        fast[ALL_BANDS - 1] = 1.;
+        let profile = glow_profile(&fast);
+        assert_eq!(profile[PROFILE_LEN / 2], 1., "{profile:?}");
+    }
+
+    #[test]
+    fn spikes_shoot_out_then_fade() {
+        let spike = Spike {
+            position: 0.1,
+            born: 0.,
+            length: 40.,
+            width: 4.,
+        };
+        assert_eq!(spike.shape(0.).length, 0.);
+        let out = spike.shape(SPIKE_GROW);
+        assert_eq!(out.length, 40.);
+        assert!(out.alpha > 0.9);
+        assert!(spike.shape(SPIKE_LIFE * 0.9).alpha < 0.1);
     }
 }
