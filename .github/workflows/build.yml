@@ -34,13 +34,13 @@ jobs:
 
       - name: Build
         run: |
-          cargo build --release
+          cargo build --release --locked
           ./target/release/niri-vu --version
           ldd target/release/niri-vu
 
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --release -- -D warnings
+        run: cargo clippy --release --locked -- -D warnings
 
       - name: Format
         if: ${{ !cancelled() }}
@@ -57,7 +57,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist/niri-vu
-          cp target/release/niri-vu niri-vu.service README.md LICENSE Cargo.lock dist/niri-vu/
+          cp target/release/niri-vu niri-vu.service README.md LICENSE dist/niri-vu/
           tar -C dist -czf niri-vu-x86_64-haswell.tar.gz niri-vu
           sha256sum niri-vu-x86_64-haswell.tar.gz | tee niri-vu-x86_64-haswell.tar.gz.sha256
 
