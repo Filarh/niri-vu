@@ -32,17 +32,27 @@ jobs:
           key: cargo-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           restore-keys: cargo-
 
-      - name: Format
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --release -- -D warnings
-
       - name: Build
         run: |
           cargo build --release
           ./target/release/niri-vu --version
           ldd target/release/niri-vu
+
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --release -- -D warnings
+
+      - name: Format
+        if: ${{ !cancelled() }}
+        run: |
+          cargo fmt --check || { cargo fmt && git config --global --add safe.directory "$GITHUB_WORKSPACE" && git diff > fmt.diff; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fmt-diff
+          path: fmt.diff
+          if-no-files-found: ignore
 
       - name: Package
         run: |
