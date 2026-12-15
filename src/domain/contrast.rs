@@ -39,6 +39,12 @@ impl Contrast {
         self.floor += (mean - self.floor) * self.floor_coefficient;
     }
 
+    /// A band level shown with contrast, but with a body of its own: the level itself, squared
+    /// and weighted by `body`, so that bands below the others still show, thinner.
+    pub fn apply_with_body(&self, level: f64, body: f64) -> f64 {
+        self.apply(level).max(level * level * body)
+    }
+
     /// A band level shown with contrast, in [0, 1].
     pub fn apply(&self, level: f64) -> f64 {
         let floor = self.floor * 0.9;
@@ -71,6 +77,18 @@ mod tests {
         let high = contrast.apply(0.9);
         assert!(high > 0.95, "{high}");
         assert!(low < 0.35, "{low}");
+    }
+
+    #[test]
+    fn a_body_keeps_quieter_bands_visible() {
+        let mut contrast = Contrast::new(1. / 60.);
+        for _ in 0..600 {
+            contrast.update(&[0.6, 0.9]);
+        }
+        let quiet = contrast.apply_with_body(0.6, 0.6);
+        assert!(quiet > 0.2 && quiet < 0.5, "{quiet}");
+        assert!(contrast.apply_with_body(0.9, 0.6) > 0.95);
+        assert_eq!(contrast.apply_with_body(0., 0.6), 0.);
     }
 
     #[test]

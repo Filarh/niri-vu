@@ -287,7 +287,8 @@ impl BorderMeter {
             frame.drop_count += 1;
         }
 
-        let profile = glow_profile(&self.fast.map(|f| self.contrast.apply(f)));
+        // Every stretch shows its band; the bands leading now swell to the full width.
+        let profile = glow_profile(&self.fast.map(|f| self.contrast.apply_with_body(f, 0.6)));
         let widest = profile.iter().copied().fold(0., f64::max);
         let show_peak = b.hold_ticks > 0;
         let silent = self.level < SILENCE
