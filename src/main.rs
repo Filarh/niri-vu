@@ -45,7 +45,8 @@ Needs a niri build with the SetWindowBorderLevel IPC action.
 Options:
       --dry-run         Print window levels instead of sending them to niri
       --rate <HZ>       Most level updates per second, like the display refresh [default: 60]
-      --floor <DB>      Level shown as 0, in dBFS [default: -45]
+      --floor-db <DB>   Peak level shown as an empty meter, in dBFS; peaks from there up to
+                        0 dBFS fill the meter linearly in dB [default: -45]
       --attack <MS>     Rise time constant in milliseconds [default: 10]
       --release <MS>    Fall time constant in milliseconds [default: 300]
       --hold <MS>       How long the peak mark holds before falling, 0 to hide it [default: 1000]
@@ -226,7 +227,8 @@ fn parse_args() -> Options {
         match arg.as_str() {
             "--dry-run" => opts.dry_run = true,
             "--rate" => opts.rate = number(&mut args, "--rate", 1., 240.),
-            "--floor" => opts.floor_db = number(&mut args, "--floor", -120., -1.),
+            // --floor is the name of earlier versions.
+            "--floor-db" | "--floor" => opts.floor_db = number(&mut args, "--floor-db", -120., -1.),
             "--attack" => opts.attack_ms = number(&mut args, "--attack", 0., 10_000.),
             "--release" => opts.release_ms = number(&mut args, "--release", 0., 10_000.),
             "--hold" => opts.hold_ms = number(&mut args, "--hold", 0., 10_000.),

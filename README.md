@@ -17,6 +17,9 @@ branch.
   translated with `/proc/*/status` `NSpid`. Notification and accessibility sounds are ignored.
 - While a mapped stream is running, a passive monitor stream is linked to its output and its peak
   level is measured on the PipeWire data thread.
+- The level is the sample peak on a dB scale, like a PPM: peaks from `--floor-db` (-45 dBFS by
+  default) up to 0 dBFS fill the meter linearly in dB, so -13 dBFS lights about 70% of it and
+  -30 dBFS about a third. The ballistics and the peak hold below work on this dB scale.
 - A timer at the display rate (60 Hz by default) runs the level, on a dB scale, through VU/PPM
   ballistics: 10 ms attack, 300 ms release, and a peak-hold mark that holds for 1 s and then
   falls. It sends `SetWindowBorderLevel` at most once per tick per window, and only when the
@@ -60,7 +63,7 @@ systemctl --user start niri-vu.service
 ```
 
 `niri-vu --dry-run` prints the levels instead of sending them. See `niri-vu --help` for the
-update rate, dB floor, attack/release times and peak hold.
+update rate, dB floor (`--floor-db`), attack/release times and peak hold.
 
 ## Limitations
 
