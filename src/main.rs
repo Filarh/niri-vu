@@ -1,0 +1,821 @@
+//! niri-vu: shows the audio level of every window that plays sound on its niri border.
+//!
+//! PipeWire playback streams are mapped to niri windows through their process id, walking up the
+//! process tree because browsers play audio from child processes. While a mapped stream is
+//! running, a passive monitor stream measures its peak level, which is smoothed and sent to niri
+//! with the `SetWindowBorderLevel` action. When nothing plays, no monitor streams and no timers
+//! exist, and the daemon only wakes up for PipeWire and niri events.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use std::{env, fs, process};
+
+use niri_ipc::state::{EventStreamStatePart as _, WindowsState};
+use niri_ipc::{Event, Request};
+use pipewire as pw;
+use pw::client::{Client, ClientChangeMask, ClientInfoRef, ClientListener};
+use pw::loop_::{Signal, TimerSource};
+use pw::main_loop::MainLoopRc;
+use pw::node::{Node, NodeChangeMask, NodeInfoRef, NodeListener, NodeState};
+use pw::registry::{GlobalObject, RegistryRc};
+use pw::spa;
+use pw::spa::support::system::IoFlags;
+use pw::spa::utils::dict::DictRef;
+use pw::stream::{StreamFlags, StreamListener, StreamRc};
+use pw::types::ObjectType;
+
+const USAGE: &str = "\
+Usage: niri-vu [OPTIONS]
+
+Shows the audio level of every window that plays sound on its niri border.
+Needs a niri build with the SetWindowBorderLevel IPC action.
+
+Options:
+      --dry-run         Print window levels instead of sending them to niri
+      --rate <HZ>       Level updates per second [default: 30]
+      --floor <DB>      Level shown as 0, in dBFS [default: -45]
+      --attack <MS>     Rise time constant in milliseconds [default: 15]
+      --release <MS>    Fall time constant in milliseconds [default: 250]
+  -h, --help            Print help
+  -V, --version         Print version";
+
+/// Media roles of short sounds that are not worth showing.
+const IGNORED_ROLES: &[&str] = &["event", "a11y", "notification", "accessibility"];
+
+/// Smallest level change that is sent to niri.
+const LEVEL_STEP: f64 = 0.02;
+
+struct Options {
+    dry_run: bool,
+    rate: f64,
+    floor_db: f64,
+    attack_ms: f64,
+    release_ms: f64,
+}
+
+/// Where window levels go.
+enum Output {
+    /// Print them to stdout.
+    DryRun,
+    /// Send them to niri over this IPC connection.
+    Niri(UnixStream),
+}
+
+/// A passive monitor stream connected to the output of one playback stream.
+struct Monitor {
+    /// Highest absolute sample value since the last tick, as `f32` bits.
+    peak: Arc<AtomicU32>,
+    _listener: StreamListener<()>,
+    stream: StreamRc,
+}
+
+/// A PipeWire playback stream (`Stream/Output/Audio` node).
+struct PlaybackStream {
+    _proxy: Node,
+    _listener: NodeListener,
+    name: String,
+    serial: Option<String>,
+    client: Option<u32>,
+    pid: Option<u32>,
+    binary: Option<String>,
+    ignored: bool,
+    running: bool,
+    /// niri windows this stream is shown on; empty unless it is being monitored.
+    windows: Vec<u64>,
+    monitor: Option<Monitor>,
+}
+
+/// A PipeWire client, used as a fallback to find the process of a stream.
+struct PwClient {
+    _proxy: Client,
+    _listener: ClientListener,
+    pid: Option<u32>,
+}
+
+#[derive(Default)]
+struct WindowLevel {
+    /// Smoothed level.
+    level: f64,
+    /// Last level sent to niri.
+    sent: f64,
+}
+
+struct State {
+    opts: Options,
+    main_loop: &'static MainLoopRc,
+    core: pw::core::CoreRc,
+    output: Output,
+    failed: bool,
+    timer: Option<TimerSource<'static>>,
+    timer_armed: bool,
+    attack: f64,
+    release: f64,
+    streams: HashMap<u32, PlaybackStream>,
+    clients: HashMap<u32, PwClient>,
+    niri_windows: WindowsState,
+    windows_by_pid: HashMap<u32, Vec<u64>>,
+    levels: HashMap<u64, WindowLevel>,
+}
+
+fn main() {
+    let opts = parse_args();
+    if let Err(err) = run(opts) {
+        eprintln!("niri-vu: {err}");
+        process::exit(1);
+    }
+}
+
+fn parse_args() -> Options {
+    let mut opts = Options {
+        dry_run: false,
+        rate: 30.,
+        floor_db: -45.,
+        attack_ms: 15.,
+        release_ms: 250.,
+    };
+
+    fn number(args: &mut impl Iterator<Item = String>, name: &str, min: f64, max: f64) -> f64 {
+        match args.next().and_then(|v| v.parse::<f64>().ok()) {
+            Some(v) if (min..=max).contains(&v) => v,
+            _ => {
+                eprintln!("niri-vu: {name} needs a number between {min} and {max}");
+                process::exit(2);
+            }
+        }
+    }
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dry-run" => opts.dry_run = true,
+            "--rate" => opts.rate = number(&mut args, "--rate", 1., 120.),
+            "--floor" => opts.floor_db = number(&mut args, "--floor", -120., -1.),
+            "--attack" => opts.attack_ms = number(&mut args, "--attack", 0., 10_000.),
+            "--release" => opts.release_ms = number(&mut args, "--release", 0., 10_000.),
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("niri-vu {}", env!("CARGO_PKG_VERSION"));
+                process::exit(0);
+            }
+            _ => {
+                eprintln!("niri-vu: unknown argument: {arg}\n\n{USAGE}");
+                process::exit(2);
+            }
+        }
+    }
+
+    opts
+}
+
+fn run(opts: Options) -> Result<(), Box<dyn Error>> {
+    let socket_path = env::var_os("NIRI_SOCKET").ok_or("NIRI_SOCKET is not set")?;
+
+    // Window events: the initial burst carries all windows, then changes follow.
+    let mut events = UnixStream::connect(&socket_path)?;
+    events.write_all(serde_json::to_string(&Request::EventStream)?.as_bytes())?;
+    events.write_all(b"\n")?;
+
+    // Actions go over their own connection, whose replies are only checked for errors.
+    let (output, replies) = if opts.dry_run {
+        (Output::DryRun, None)
+    } else {
+        let socket = UnixStream::connect(&socket_path)?;
+        socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+        let replies = socket.try_clone()?;
+        (Output::Niri(socket), Some(replies))
+    };
+
+    pw::init();
+    // The main loop lives until the process exits; leaking it lets loop sources be stored in
+    // the state that their callbacks use.
+    let main_loop: &'static MainLoopRc = Box::leak(Box::new(MainLoopRc::new(None)?));
+    let context = pw::context::ContextRc::new(main_loop, None)?;
+    let core = context.connect_rc(None)?;
+    let registry = core.get_registry_rc()?;
+
+    let _core_listener = core
+        .add_listener_local()
+        .error(move |id, _seq, _res, message| {
+            eprintln!("niri-vu: PipeWire error on object {id}: {message}");
+            if id == pw::core::PW_ID_CORE {
+                main_loop.quit();
+            }
+        })
+        .register();
+
+    let _sigint = main_loop.loop_().add_signal_local(Signal::SIGINT, move || main_loop.quit());
+    let _sigterm = main_loop.loop_().add_signal_local(Signal::SIGTERM, move || main_loop.quit());
+
+    let dt = 1. / opts.rate;
+    let state = Rc::new(RefCell::new(State {
+        attack: smoothing_coefficient(dt, opts.attack_ms),
+        release: smoothing_coefficient(dt, opts.release_ms),
+        opts,
+        main_loop,
+        core: core.clone(),
+        output,
+        failed: false,
+        timer: None,
+        timer_armed: false,
+        streams: HashMap::new(),
+        clients: HashMap::new(),
+        niri_windows: WindowsState::default(),
+        windows_by_pid: HashMap::new(),
+        levels: HashMap::new(),
+    }));
+
+    let weak = Rc::downgrade(&state);
+    let timer = main_loop.loop_().add_timer(move |_| {
+        if let Some(state) = weak.upgrade() {
+            state.borrow_mut().tick();
+        }
+    });
+    state.borrow_mut().timer = Some(timer);
+
+    let weak = Rc::downgrade(&state);
+    let registry_weak = registry.downgrade();
+    let weak_remove = weak.clone();
+    let _registry_listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            let (Some(state), Some(registry)) = (weak.upgrade(), registry_weak.upgrade()) else {
+                return;
+            };
+            let media_class = global.props.and_then(|props| props.get("media.class"));
+            match global.type_ {
+                ObjectType::Node if media_class == Some("Stream/Output/Audio") => {
+                    add_stream(&state, &registry, global);
+                }
+                ObjectType::Client => add_client(&state, &registry, global),
+                _ => (),
+            }
+        })
+        .global_remove(move |id| {
+            if let Some(state) = weak_remove.upgrade() {
+                state.borrow_mut().remove_global(id);
+            }
+        })
+        .register();
+
+    let weak = Rc::downgrade(&state);
+    let buffer = RefCell::new(Vec::new());
+    let _events_source = main_loop.loop_().add_io(events, IoFlags::IN, move |socket| {
+        let mut chunk = [0; 16 * 1024];
+        let n = match socket.read(&mut chunk) {
+            Ok(0) => {
+                eprintln!("niri-vu: niri closed the event stream");
+                main_loop.quit();
+                return;
+            }
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return,
+            Err(err) => {
+                eprintln!("niri-vu: error reading niri events: {err}");
+                main_loop.quit();
+                return;
+            }
+        };
+
+        let Some(state) = weak.upgrade() else { return };
+        let mut buffer = buffer.borrow_mut();
+        buffer.extend_from_slice(&chunk[..n]);
+
+        let mut windows_changed = false;
+        let mut state = state.borrow_mut();
+        while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=end).collect();
+            // The first line is the reply to the request; events of newer niri versions that
+            // this build doesn't know are skipped too.
+            let Ok(event) = serde_json::from_slice::<Event>(&line) else { continue };
+            windows_changed |= matches!(
+                event,
+                Event::WindowsChanged { .. }
+                    | Event::WindowOpenedOrChanged { .. }
+                    | Event::WindowClosed { .. }
+            );
+            state.niri_windows.apply(event);
+        }
+        if windows_changed {
+            state.on_windows_changed();
+        }
+    });
+
+    let reported = Cell::new(false);
+    let _replies_source = replies.map(|replies| {
+        main_loop.loop_().add_io(replies, IoFlags::IN, move |socket| {
+            let mut chunk = [0; 4096];
+            match socket.read(&mut chunk) {
+                Ok(0) => {
+                    eprintln!("niri-vu: niri closed the connection");
+                    main_loop.quit();
+                }
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    if !reported.get() && text.contains("\"Err\"") {
+                        reported.set(true);
+                        eprintln!(
+                            "niri-vu: niri rejected a request (does it support \
+                             SetWindowBorderLevel?): {}",
+                            text.trim()
+                        );
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                Err(err) => {
+                    eprintln!("niri-vu: error reading niri replies: {err}");
+                    main_loop.quit();
+                }
+            }
+        })
+    });
+
+    main_loop.run();
+
+    let mut state = state.borrow_mut();
+    state.clear_all_levels();
+    // Disconnect monitors and drop proxies while the core is still alive.
+    state.streams.clear();
+    state.clients.clear();
+    if state.failed {
+        return Err("lost the connection to niri".into());
+    }
+    Ok(())
+}
+
+fn add_stream(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &GlobalObject<&DictRef>) {
+    let proxy: Node = match registry.bind(global) {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            eprintln!("niri-vu: error binding node {}: {err}", global.id);
+            return;
+        }
+    };
+
+    let id = global.id;
+    let weak = Rc::downgrade(state);
+    let listener = proxy
+        .add_listener_local()
+        .info(move |info| {
+            if let Some(state) = weak.upgrade() {
+                state.borrow_mut().on_stream_info(id, info);
+            }
+        })
+        .register();
+
+    let stream = PlaybackStream {
+        _proxy: proxy,
+        _listener: listener,
+        name: String::new(),
+        serial: None,
+        client: None,
+        pid: None,
+        binary: None,
+        ignored: false,
+        running: false,
+        windows: Vec::new(),
+        monitor: None,
+    };
+    state.borrow_mut().streams.insert(id, stream);
+}
+
+fn add_client(state: &Rc<RefCell<State>>, registry: &RegistryRc, global: &GlobalObject<&DictRef>) {
+    let proxy: Client = match registry.bind(global) {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            eprintln!("niri-vu: error binding client {}: {err}", global.id);
+            return;
+        }
+    };
+
+    let id = global.id;
+    let weak = Rc::downgrade(state);
+    let listener = proxy
+        .add_listener_local()
+        .info(move |info| {
+            if let Some(state) = weak.upgrade() {
+                state.borrow_mut().on_client_info(id, info);
+            }
+        })
+        .register();
+
+    let client = PwClient {
+        _proxy: proxy,
+        _listener: listener,
+        pid: None,
+    };
+    state.borrow_mut().clients.insert(id, client);
+}
+
+impl State {
+    fn on_stream_info(&mut self, id: u32, info: &NodeInfoRef) {
+        let Some(stream) = self.streams.get_mut(&id) else { return };
+
+        if info.change_mask().contains(NodeChangeMask::PROPS) {
+            if let Some(props) = info.props() {
+                let parse = |key: &str| props.get(key).and_then(|v| v.parse::<u32>().ok());
+                stream.name = props
+                    .get("application.name")
+                    .or_else(|| props.get("node.name"))
+                    .unwrap_or_default()
+                    .to_owned();
+                stream.serial = props.get("object.serial").map(str::to_owned);
+                stream.client = parse("client.id");
+                stream.pid = parse("application.process.id");
+                stream.binary = props.get("application.process.binary").map(str::to_owned);
+                stream.ignored = props.get("media.role").is_some_and(|role| {
+                    IGNORED_ROLES.iter().any(|r| r.eq_ignore_ascii_case(role))
+                });
+            }
+        }
+        stream.running = matches!(info.state(), NodeState::Running);
+
+        self.sync_stream(id);
+    }
+
+    fn on_client_info(&mut self, id: u32, info: &ClientInfoRef) {
+        let Some(client) = self.clients.get_mut(&id) else { return };
+        if !info.change_mask().contains(ClientChangeMask::PROPS) {
+            return;
+        }
+        let Some(props) = info.props() else { return };
+
+        let parse = |key: &str| props.get(key).and_then(|v| v.parse::<u32>().ok());
+        client.pid = parse("application.process.id").or_else(|| parse("pipewire.sec.pid"));
+
+        let streams: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| stream.client == Some(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for stream in streams {
+            self.sync_stream(stream);
+        }
+    }
+
+    fn remove_global(&mut self, id: u32) {
+        self.clients.remove(&id);
+        if let Some(stream) = self.streams.remove(&id) {
+            drop(stream.monitor);
+            self.release_windows(stream.windows);
+            self.update_timer();
+        }
+    }
+
+    fn on_windows_changed(&mut self) {
+        let mut windows_by_pid: HashMap<u32, Vec<u64>> = HashMap::new();
+        for window in self.niri_windows.windows.values() {
+            if let Some(pid) = window.pid.and_then(|pid| u32::try_from(pid).ok()) {
+                windows_by_pid.entry(pid).or_default().push(window.id);
+            }
+        }
+        for windows in windows_by_pid.values_mut() {
+            windows.sort_unstable();
+        }
+        if windows_by_pid == self.windows_by_pid {
+            return;
+        }
+        self.windows_by_pid = windows_by_pid;
+
+        let streams: Vec<u32> = self.streams.keys().copied().collect();
+        for stream in streams {
+            self.sync_stream(stream);
+        }
+    }
+
+    /// Starts or stops monitoring a stream according to its state and window.
+    fn sync_stream(&mut self, id: u32) {
+        let Some(stream) = self.streams.get(&id) else { return };
+
+        let windows = if stream.running && !stream.ignored {
+            let pid = stream.pid.or_else(|| {
+                let client = self.clients.get(&stream.client?)?;
+                client.pid
+            });
+            pid.map(|pid| self.windows_for_pid(pid, stream.binary.as_deref()))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let stream = self.streams.get_mut(&id).unwrap();
+        if stream.windows == windows {
+            return;
+        }
+
+        if windows.is_empty() {
+            stream.monitor = None;
+        } else if stream.monitor.is_none() {
+            let target = stream.serial.clone().unwrap_or_else(|| id.to_string());
+            match create_monitor(&self.core, &target) {
+                Ok(monitor) => stream.monitor = Some(monitor),
+                Err(err) => {
+                    eprintln!("niri-vu: error monitoring stream {id}: {err}");
+                    return;
+                }
+            }
+        }
+
+        eprintln!(
+            "niri-vu: stream {id} ({}) {}",
+            stream.name,
+            if windows.is_empty() {
+                String::from("stopped")
+            } else {
+                format!("plays on windows {windows:?}")
+            }
+        );
+
+        let old = std::mem::replace(&mut stream.windows, windows);
+        self.release_windows(old);
+        self.update_timer();
+    }
+
+    /// Finds the niri windows of a process or of its closest ancestor that has windows.
+    fn windows_for_pid(&self, pid: u32, binary: Option<&str>) -> Vec<u64> {
+        let mut pid = resolve_namespaced_pid(pid, binary);
+        // Bound the walk in case of a malformed process tree.
+        for _ in 0..64 {
+            if let Some(windows) = self.windows_by_pid.get(&pid) {
+                return windows.clone();
+            }
+            match parent_pid(pid) {
+                Some(parent) if parent > 1 => pid = parent,
+                _ => break,
+            }
+        }
+        Vec::new()
+    }
+
+    /// Clears the level of windows that no monitored stream plays on anymore.
+    fn release_windows(&mut self, windows: Vec<u64>) {
+        for window in windows {
+            let still_playing = self.streams.values().any(|s| s.windows.contains(&window));
+            if still_playing {
+                continue;
+            }
+            if let Some(level) = self.levels.remove(&window) {
+                if level.sent != 0. {
+                    self.send(window, 0.);
+                }
+            }
+        }
+    }
+
+    fn clear_all_levels(&mut self) {
+        let windows: Vec<u64> = self.levels.keys().copied().collect();
+        for window in windows {
+            if self.levels.remove(&window).is_some_and(|level| level.sent != 0.) {
+                self.send(window, 0.);
+            }
+        }
+    }
+
+    /// Runs the timer only while some stream is being monitored.
+    fn update_timer(&mut self) {
+        let active = self.streams.values().any(|s| s.monitor.is_some());
+        if active == self.timer_armed {
+            return;
+        }
+        let Some(timer) = &self.timer else { return };
+
+        let interval = Duration::from_secs_f64(1. / self.opts.rate);
+        let res = if active {
+            timer.update_timer(Some(interval), Some(interval))
+        } else {
+            timer.update_timer(None, None)
+        };
+        if let Err(err) = res.into_sync_result() {
+            eprintln!("niri-vu: error updating the timer: {err}");
+        }
+        self.timer_armed = active;
+    }
+
+    fn tick(&mut self) {
+        let mut targets: HashMap<u64, f64> = HashMap::new();
+        for stream in self.streams.values() {
+            let Some(monitor) = &stream.monitor else { continue };
+            let peak = f32::from_bits(monitor.peak.swap(0, Ordering::Relaxed));
+            let level = peak_to_level(peak, self.opts.floor_db);
+            for window in &stream.windows {
+                let target = targets.entry(*window).or_default();
+                *target = target.max(level);
+            }
+        }
+
+        let mut updates = Vec::new();
+        for (window, target) in targets {
+            let level = self.levels.entry(window).or_default();
+            let coefficient = if target > level.level {
+                self.attack
+            } else {
+                self.release
+            };
+            level.level += (target - level.level) * coefficient;
+
+            let value = (level.level * 100.).round() / 100.;
+            if (value - level.sent).abs() >= LEVEL_STEP || (value != level.sent && value == 0.) {
+                level.sent = value;
+                updates.push((window, value));
+            }
+        }
+
+        for (window, value) in updates {
+            self.send(window, value);
+        }
+    }
+
+    fn send(&mut self, window: u64, level: f64) {
+        match &mut self.output {
+            Output::DryRun => {
+                let app_id = self
+                    .niri_windows
+                    .windows
+                    .get(&window)
+                    .and_then(|w| w.app_id.as_deref())
+                    .unwrap_or_default();
+                println!("window {window} ({app_id}) level {level:.2}");
+            }
+            Output::Niri(socket) => {
+                let request = serde_json::json!({
+                    "Action": { "SetWindowBorderLevel": { "id": window, "level": level } }
+                });
+                let mut line = request.to_string();
+                line.push('\n');
+                if let Err(err) = socket.write_all(line.as_bytes()) {
+                    if !self.failed {
+                        eprintln!("niri-vu: error sending to niri: {err}");
+                        self.failed = true;
+                        self.main_loop.quit();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Connects a passive monitor stream to the output of the playback stream `target`.
+fn create_monitor(core: &pw::core::CoreRc, target: &str) -> Result<Monitor, pw::Error> {
+    let props = pw::properties::properties! {
+        "media.type" => "Audio",
+        "media.category" => "Capture",
+        "media.role" => "DSP",
+        "node.name" => "niri-vu",
+        "node.description" => "niri-vu level meter",
+        "target.object" => target,
+        // Only follow the stream, never fall back or move to another node such as a microphone.
+        "node.dont-fallback" => "true",
+        "node.dont-reconnect" => "true",
+        "node.dont-move" => "true",
+        // Don't keep the graph running and don't add latency to the stream.
+        "node.passive" => "true",
+        "stream.monitor" => "true",
+        "stream.dont-remix" => "true",
+    };
+    let stream = StreamRc::new(core.clone(), "niri-vu", props)?;
+
+    let peak = Arc::new(AtomicU32::new(0));
+    let peak_rt = peak.clone();
+    // Runs on the PipeWire data thread, so it only touches the atomic.
+    let listener = stream
+        .add_local_listener_with_user_data(())
+        .process(move |stream, _| {
+            let Some(mut buffer) = stream.dequeue_buffer() else { return };
+            let mut max = 0f32;
+            for data in buffer.datas_mut() {
+                let chunk = data.chunk();
+                let offset = chunk.offset() as usize;
+                let size = chunk.size() as usize;
+                let Some(bytes) = data.data() else { continue };
+                let end = offset.saturating_add(size).min(bytes.len());
+                let start = offset.min(end);
+                for sample in bytes[start..end].chunks_exact(4) {
+                    let sample = f32::from_ne_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                    max = max.max(sample.abs());
+                }
+            }
+            // Bits of non-negative floats order like the floats themselves.
+            peak_rt.fetch_max(max.to_bits(), Ordering::Relaxed);
+        })
+        .register()?;
+
+    // Native rate and channels, as 32-bit floats.
+    let mut audio_info = spa::param::audio::AudioInfoRaw::new();
+    audio_info.set_format(spa::param::audio::AudioFormat::F32LE);
+    let format = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: audio_info.into(),
+    };
+    let format: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
+        io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(format),
+    )
+    .map_err(|_| pw::Error::CreationFailed)?
+    .0
+    .into_inner();
+    let format = spa::pod::Pod::from_bytes(&format).ok_or(pw::Error::CreationFailed)?;
+
+    stream.connect(
+        spa::utils::Direction::Input,
+        None,
+        StreamFlags::AUTOCONNECT
+            | StreamFlags::MAP_BUFFERS
+            | StreamFlags::RT_PROCESS
+            | StreamFlags::DONT_RECONNECT,
+        &mut [format],
+    )?;
+
+    Ok(Monitor {
+        peak,
+        _listener: listener,
+        stream,
+    })
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        // Stop processing on the data thread before the listener goes away.
+        let _ = self.stream.disconnect();
+    }
+}
+
+/// Maps a peak sample value to a level in [0, 1] on a dB scale.
+fn peak_to_level(peak: f32, floor_db: f64) -> f64 {
+    if peak.is_nan() || peak <= 0. {
+        return 0.;
+    }
+    let db = 20. * f64::from(peak).log10();
+    ((db - floor_db) / -floor_db).clamp(0., 1.)
+}
+
+/// Coefficient of a one-pole smoother running every `dt` seconds.
+fn smoothing_coefficient(dt: f64, time_constant_ms: f64) -> f64 {
+    if time_constant_ms <= 0. {
+        1.
+    } else {
+        1. - (-dt * 1000. / time_constant_ms).exp()
+    }
+}
+
+fn read_status_field(pid: u32, field: &str) -> Option<String> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+        .map(|value| value.trim().to_owned())
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    read_status_field(pid, "PPid")?.parse().ok()
+}
+
+fn comm_matches(pid: u32, binary: &str) -> bool {
+    let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+        return false;
+    };
+    // comm is truncated to 15 bytes.
+    let comm = comm.trim_end_matches('\n');
+    !comm.is_empty() && binary.as_bytes().starts_with(comm.as_bytes())
+}
+
+/// Translates the pid a sandboxed process reports about itself (for example inside bubblewrap,
+/// which WebKitGTK and Flatpak use) into its pid in our namespace.
+fn resolve_namespaced_pid(pid: u32, binary: Option<&str>) -> u32 {
+    let Some(binary) = binary.and_then(|b| b.rsplit('/').next()) else {
+        return pid;
+    };
+    if comm_matches(pid, binary) {
+        return pid;
+    }
+
+    let Ok(entries) = fs::read_dir("/proc") else { return pid };
+    let candidates: HashSet<u32> = entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|&candidate: &u32| {
+            // NSpid lists the pid in every nested namespace, outermost first.
+            read_status_field(candidate, "NSpid").is_some_and(|nspid| {
+                let pids: Vec<&str> = nspid.split_whitespace().collect();
+                pids.len() > 1 && pids.last().and_then(|p| p.parse().ok()) == Some(pid)
+            })
+        })
+        .filter(|&candidate| comm_matches(candidate, binary))
+        .collect();
+
+    // Several sandboxes may reuse the same inner pid; only trust an unambiguous match.
+    if candidates.len() == 1 {
+        candidates.into_iter().next().unwrap()
+    } else {
+        pid
+    }
+}

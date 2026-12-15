@@ -1,0 +1,69 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    env:
+      RUSTFLAGS: -C target-cpu=haswell
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed base-devel clang git github-cli libpipewire rust
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: cargo-
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --release -- -D warnings
+
+      - name: Build
+        run: |
+          cargo build --release
+          ./target/release/niri-vu --version
+          ldd target/release/niri-vu
+
+      - name: Package
+        run: |
+          mkdir -p dist/niri-vu
+          cp target/release/niri-vu niri-vu.service README.md LICENSE Cargo.lock dist/niri-vu/
+          tar -C dist -czf niri-vu-x86_64-haswell.tar.gz niri-vu
+          sha256sum niri-vu-x86_64-haswell.tar.gz | tee niri-vu-x86_64-haswell.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: niri-vu-x86_64-haswell
+          path: niri-vu-x86_64-haswell.tar.gz*
+
+      - name: Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then tag="$GITHUB_REF_NAME"; else tag="build-${GITHUB_SHA::7}"; fi
+          gh release delete "$tag" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" niri-vu-x86_64-haswell.tar.gz niri-vu-x86_64-haswell.tar.gz.sha256 \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "niri-vu $tag" \
+            --notes "Release build of $GITHUB_SHA for x86_64, \`-C target-cpu=haswell\` (Haswell or newer)."

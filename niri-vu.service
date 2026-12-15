@@ -1,0 +1,13 @@
+[Unit]
+Description=Per-window audio level on niri window borders
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+Requisite=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/niri-vu
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=niri.service
