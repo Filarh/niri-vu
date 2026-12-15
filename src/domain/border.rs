@@ -136,16 +136,21 @@ impl InkDrop {
     fn shape(&self, time: f64, perimeter: f64) -> DropShape {
         let age = (time - self.born).max(0.);
         let t = (age / self.life).min(1.);
-        // Distance flown with drag, capped within niri's reach.
-        let flown = (self.speed / DROP_DRAG * (1. - (-DROP_DRAG * age).exp())).min(DROP_REACH);
-        let pinch = (t / DROP_PINCH).min(1.);
+        let pinch_time = DROP_PINCH * self.life;
+        let pinch = (age / pinch_time).min(1.);
+        // While pinching off, the drop only bulges out by about its own size on a short neck
+        // that stretches and thins; once it snaps, it flies, slowing down with drag.
+        let bulge = self.size * (0.4 + 1.6 * pinch);
+        let flight = (age - pinch_time).max(0.);
+        let flown = self.speed / DROP_DRAG * (1. - (-DROP_DRAG * flight).exp());
+        let flown = flown.min(DROP_REACH - bulge);
         let neck = if pinch < 1. { 1. - pinch * pinch } else { 0. };
         let fade = ((t - DROP_PINCH) / (1. - DROP_PINCH)).clamp(0., 1.);
         let along = flown * self.angle.sin() / perimeter.max(1.);
         let round = |x: f64, k: f64| (x * k).round() / k;
         DropShape {
             position: round((self.base + along).rem_euclid(1.), 10_000.),
-            distance: round(flown * self.angle.cos(), 100.),
+            distance: round(bulge + flown * self.angle.cos(), 100.),
             // Swells as it pinches off, then shrinks a little as it flies.
             size: round(self.size * (0.6 + 0.4 * pinch) * (1. - 0.3 * fade), 100.),
             alpha: round((1. - fade).powf(1.2), 100.),
@@ -391,11 +396,20 @@ mod tests {
             life: 0.3,
         };
         let start = drop.shape(0., 2000.);
-        assert_eq!((start.distance, start.neck, start.alpha), (0., 1., 1.));
+        assert_eq!((start.neck, start.alpha, start.position), (1., 1., 0.1));
+        // It starts as a bulge on the glow.
+        assert!(start.distance < drop.size);
 
-        let snapped = drop.shape(0.3 * DROP_PINCH + 0.01, 2000.);
+        // Until it snaps it stays within about twice its size of the glow: a short neck.
+        let pinching = drop.shape(0.3 * DROP_PINCH * 0.9, 2000.);
+        assert!(pinching.neck > 0.);
+        assert!(pinching.distance <= 2. * drop.size, "{pinching:?}");
+        assert_eq!(pinching.position, 0.1);
+
+        // Then it flies off, also along the outline at its angle.
+        let snapped = drop.shape(0.3 * DROP_PINCH + 0.05, 2000.);
         assert_eq!(snapped.neck, 0.);
-        assert!(snapped.distance > 0.);
+        assert!(snapped.distance > pinching.distance);
         assert!(snapped.position > 0.1);
 
         let late = drop.shape(0.29, 2000.);
