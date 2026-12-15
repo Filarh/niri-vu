@@ -2,17 +2,22 @@
 //!
 //! PipeWire playback streams are mapped to niri windows through their process id, walking up the
 //! process tree because browsers play audio from child processes. While a mapped stream is
-//! running, a passive monitor stream measures its peak level, which is smoothed and sent to niri
-//! with the `SetWindowBorderLevel` action. When nothing plays, no monitor streams and no timers
-//! exist, and the daemon only wakes up for PipeWire and niri events.
+//! running, a passive monitor stream measures its peak level. A timer at the display rate runs
+//! the level through VU/PPM-like ballistics (fast attack, slow release, falling peak hold) and
+//! sends it to niri with the `SetWindowBorderLevel` action.
+//!
+//! The timer only runs while some window shows a level: when all levels have decayed to 0 it
+//! stops, and the data thread wakes the main loop again when a monitor hears sound. When nothing
+//! plays, no monitor streams exist either, and the daemon only wakes up for PipeWire and niri
+//! events.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs, process};
@@ -39,10 +44,11 @@ Needs a niri build with the SetWindowBorderLevel IPC action.
 
 Options:
       --dry-run         Print window levels instead of sending them to niri
-      --rate <HZ>       Level updates per second [default: 30]
+      --rate <HZ>       Most level updates per second, like the display refresh [default: 60]
       --floor <DB>      Level shown as 0, in dBFS [default: -45]
-      --attack <MS>     Rise time constant in milliseconds [default: 15]
-      --release <MS>    Fall time constant in milliseconds [default: 250]
+      --attack <MS>     Rise time constant in milliseconds [default: 10]
+      --release <MS>    Fall time constant in milliseconds [default: 300]
+      --hold <MS>       How long the peak mark holds before falling, 0 to hide it [default: 1000]
   -h, --help            Print help
   -V, --version         Print version";
 
@@ -50,7 +56,13 @@ Options:
 const IGNORED_ROLES: &[&str] = &["event", "a11y", "notification", "accessibility"];
 
 /// Smallest level change that is sent to niri.
-const LEVEL_STEP: f64 = 0.02;
+const LEVEL_STEP: f64 = 0.01;
+
+/// Levels below this count as silence.
+const SILENCE: f64 = 0.005;
+
+/// Acceleration of a falling peak mark, in levels per second squared.
+const PEAK_GRAVITY: f64 = 4.;
 
 struct Options {
     dry_run: bool,
@@ -58,6 +70,7 @@ struct Options {
     floor_db: f64,
     attack_ms: f64,
     release_ms: f64,
+    hold_ms: f64,
 }
 
 /// Where window levels go.
@@ -66,6 +79,25 @@ enum Output {
     DryRun,
     /// Send them to niri over this IPC connection.
     Niri(UnixStream),
+}
+
+/// Lets the PipeWire data thread wake the main loop when sound starts while it sleeps.
+#[derive(Clone)]
+struct Waker {
+    /// Whether the main loop sleeps, waiting for sound.
+    asleep: Arc<AtomicBool>,
+    socket: Arc<UnixDatagram>,
+    /// Peak sample value above which a monitor wakes the main loop.
+    threshold: f32,
+}
+
+impl Waker {
+    /// Called on the data thread; only does a syscall when the main loop actually sleeps.
+    fn on_peak(&self, peak: f32) {
+        if peak > self.threshold && self.asleep.swap(false, Ordering::AcqRel) {
+            let _ = self.socket.send(&[0]);
+        }
+    }
 }
 
 /// A passive monitor stream connected to the output of one playback stream.
@@ -102,12 +134,19 @@ struct PwClient {
     sec_pid: Option<u32>,
 }
 
+/// Ballistics of the level shown on one window.
 #[derive(Default)]
 struct WindowLevel {
     /// Smoothed level.
     level: f64,
-    /// Last level sent to niri.
-    sent: f64,
+    /// Peak-hold level.
+    peak: f64,
+    /// Ticks left before the peak starts falling.
+    hold: u32,
+    /// Falling speed of the peak, in levels per second.
+    peak_speed: f64,
+    /// Last level and peak sent to niri.
+    sent: (f64, f64),
 }
 
 struct State {
@@ -118,8 +157,10 @@ struct State {
     failed: bool,
     timer: Option<TimerSource<'static>>,
     timer_armed: bool,
+    waker: Waker,
     attack: f64,
     release: f64,
+    hold_ticks: u32,
     streams: HashMap<u32, PlaybackStream>,
     clients: HashMap<u32, PwClient>,
     niri_windows: WindowsState,
@@ -138,10 +179,11 @@ fn main() {
 fn parse_args() -> Options {
     let mut opts = Options {
         dry_run: false,
-        rate: 30.,
+        rate: 60.,
         floor_db: -45.,
-        attack_ms: 15.,
-        release_ms: 250.,
+        attack_ms: 10.,
+        release_ms: 300.,
+        hold_ms: 1000.,
     };
 
     fn number(args: &mut impl Iterator<Item = String>, name: &str, min: f64, max: f64) -> f64 {
@@ -158,10 +200,11 @@ fn parse_args() -> Options {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dry-run" => opts.dry_run = true,
-            "--rate" => opts.rate = number(&mut args, "--rate", 1., 120.),
+            "--rate" => opts.rate = number(&mut args, "--rate", 1., 240.),
             "--floor" => opts.floor_db = number(&mut args, "--floor", -120., -1.),
             "--attack" => opts.attack_ms = number(&mut args, "--attack", 0., 10_000.),
             "--release" => opts.release_ms = number(&mut args, "--release", 0., 10_000.),
+            "--hold" => opts.hold_ms = number(&mut args, "--hold", 0., 10_000.),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 process::exit(0);
@@ -223,10 +266,22 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         .loop_()
         .add_signal_local(Signal::SIGTERM, move || main_loop.quit());
 
+    // The data thread wakes the main loop through this socket pair. The main loop starts asleep:
+    // the timer only starts once some monitor hears sound.
+    let (wake_send, wake_recv) = UnixDatagram::pair()?;
+    wake_send.set_nonblocking(true)?;
+    wake_recv.set_nonblocking(true)?;
+    let waker = Waker {
+        asleep: Arc::new(AtomicBool::new(true)),
+        socket: Arc::new(wake_send),
+        threshold: 10f64.powf(opts.floor_db / 20.) as f32,
+    };
+
     let dt = 1. / opts.rate;
     let state = Rc::new(RefCell::new(State {
         attack: smoothing_coefficient(dt, opts.attack_ms),
         release: smoothing_coefficient(dt, opts.release_ms),
+        hold_ticks: (opts.hold_ms / 1000. * opts.rate).round() as u32,
         opts,
         main_loop,
         core: core.clone(),
@@ -234,6 +289,7 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         failed: false,
         timer: None,
         timer_armed: false,
+        waker,
         streams: HashMap::new(),
         clients: HashMap::new(),
         niri_windows: WindowsState::default(),
@@ -248,6 +304,17 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         }
     });
     state.borrow_mut().timer = Some(timer);
+
+    let weak = Rc::downgrade(&state);
+    let _wake_source = main_loop
+        .loop_()
+        .add_io(wake_recv, IoFlags::IN, move |socket| {
+            let mut buf = [0; 16];
+            while socket.recv(&mut buf).is_ok() {}
+            if let Some(state) = weak.upgrade() {
+                state.borrow_mut().update_timer();
+            }
+        });
 
     let weak = Rc::downgrade(&state);
     let registry_weak = registry.downgrade();
@@ -543,7 +610,7 @@ impl State {
             stream.monitor = None;
         } else if stream.monitor.is_none() {
             let target = stream.serial.clone().unwrap_or_else(|| id.to_string());
-            match create_monitor(&self.core, &target) {
+            match create_monitor(&self.core, &target, self.waker.clone()) {
                 Ok(monitor) => stream.monitor = Some(monitor),
                 Err(err) => {
                     eprintln!("niri-vu: error monitoring stream {id}: {err}");
@@ -583,17 +650,16 @@ impl State {
         Vec::new()
     }
 
-    /// Clears the level of windows that no monitored stream plays on anymore.
+    /// Lets the level of windows that no monitored stream plays on anymore decay to 0.
     fn release_windows(&mut self, windows: Vec<u64>) {
         for window in windows {
             let still_playing = self.streams.values().any(|s| s.windows.contains(&window));
             if still_playing {
                 continue;
             }
-            if let Some(level) = self.levels.remove(&window) {
-                if level.sent != 0. {
-                    self.send(window, 0.);
-                }
+            // Closed windows need no reset; others keep ticking until their level is 0.
+            if !self.niri_windows.windows.contains_key(&window) {
+                self.levels.remove(&window);
             }
         }
     }
@@ -604,16 +670,22 @@ impl State {
             if self
                 .levels
                 .remove(&window)
-                .is_some_and(|level| level.sent != 0.)
+                .is_some_and(|level| level.sent != (0., 0.))
             {
-                self.send(window, 0.);
+                self.send(window, 0., 0.);
             }
         }
     }
 
-    /// Runs the timer only while some stream is being monitored.
+    /// Runs the timer only while some window shows a level or a monitor hears sound.
     fn update_timer(&mut self) {
-        let active = self.streams.values().any(|s| s.monitor.is_some());
+        let monitoring = self.streams.values().any(|s| s.monitor.is_some());
+        let active =
+            !self.levels.is_empty() || (monitoring && !self.waker.asleep.load(Ordering::Acquire));
+        if !active {
+            // Let the data thread wake us up again when sound starts.
+            self.waker.asleep.store(true, Ordering::Release);
+        }
         if active == self.timer_armed {
             return;
         }
@@ -642,12 +714,24 @@ impl State {
             for window in &stream.windows {
                 let target = targets.entry(*window).or_default();
                 *target = target.max(level);
+                if level > 0. {
+                    self.levels.entry(*window).or_default();
+                }
             }
         }
 
+        let dt = 1. / self.opts.rate;
+        let show_peak = self.hold_ticks > 0;
         let mut updates = Vec::new();
-        for (window, target) in targets {
-            let level = self.levels.entry(window).or_default();
+        let windows = &self.niri_windows.windows;
+        self.levels.retain(|window, level| {
+            if !windows.contains_key(window) {
+                return false;
+            }
+
+            // Windows that stopped playing decay towards 0.
+            let target = targets.get(window).copied().unwrap_or(0.);
+
             let coefficient = if target > level.level {
                 self.attack
             } else {
@@ -655,19 +739,52 @@ impl State {
             };
             level.level += (target - level.level) * coefficient;
 
-            let value = (level.level * 100.).round() / 100.;
-            if (value - level.sent).abs() >= LEVEL_STEP || (value != level.sent && value == 0.) {
-                level.sent = value;
-                updates.push((window, value));
+            if level.level >= level.peak {
+                level.peak = level.level;
+                level.hold = self.hold_ticks;
+                level.peak_speed = 0.;
+            } else if level.hold > 0 {
+                level.hold -= 1;
+            } else {
+                level.peak_speed += PEAK_GRAVITY * dt;
+                level.peak = (level.peak - level.peak_speed * dt).max(level.level);
             }
+
+            let silent = level.level < SILENCE && (!show_peak || level.peak < SILENCE);
+            let value = if silent {
+                (0., 0.)
+            } else {
+                let round = |x: f64| (x * 1000.).round() / 1000.;
+                (
+                    round(level.level),
+                    if show_peak { round(level.peak) } else { 0. },
+                )
+            };
+
+            let (sent_level, sent_peak) = level.sent;
+            let changed = (value.0 - sent_level).abs() >= LEVEL_STEP
+                || (value.1 - sent_peak).abs() >= LEVEL_STEP
+                || (silent && level.sent != (0., 0.));
+            if changed {
+                level.sent = value;
+                updates.push((*window, value));
+            }
+
+            !silent
+        });
+
+        for (window, (level, peak)) in updates {
+            self.send(window, level, peak);
         }
 
-        for (window, value) in updates {
-            self.send(window, value);
+        if self.levels.is_empty() {
+            // Everything is silent: sleep until a monitor hears sound.
+            self.waker.asleep.store(true, Ordering::Release);
         }
+        self.update_timer();
     }
 
-    fn send(&mut self, window: u64, level: f64) {
+    fn send(&mut self, window: u64, level: f64, peak: f64) {
         match &mut self.output {
             Output::DryRun => {
                 let app_id = self
@@ -676,11 +793,13 @@ impl State {
                     .get(&window)
                     .and_then(|w| w.app_id.as_deref())
                     .unwrap_or_default();
-                println!("window {window} ({app_id}) level {level:.2}");
+                println!("window {window} ({app_id}) level {level:.3} peak {peak:.3}");
             }
             Output::Niri(socket) => {
                 let request = serde_json::json!({
-                    "Action": { "SetWindowBorderLevel": { "id": window, "level": level } }
+                    "Action": {
+                        "SetWindowBorderLevel": { "id": window, "level": level, "peak": peak }
+                    }
                 });
                 let mut line = request.to_string();
                 line.push('\n');
@@ -697,7 +816,11 @@ impl State {
 }
 
 /// Connects a passive monitor stream to the output of the playback stream `target`.
-fn create_monitor(core: &pw::core::CoreRc, target: &str) -> Result<Monitor, pw::Error> {
+fn create_monitor(
+    core: &pw::core::CoreRc,
+    target: &str,
+    waker: Waker,
+) -> Result<Monitor, pw::Error> {
     let props = pw::properties::properties! {
         "media.type" => "Audio",
         "media.category" => "Capture",
@@ -740,6 +863,7 @@ fn create_monitor(core: &pw::core::CoreRc, target: &str) -> Result<Monitor, pw::
             }
             // Bits of non-negative floats order like the floats themselves.
             peak_rt.fetch_max(max.to_bits(), Ordering::Relaxed);
+            waker.on_peak(max);
         })
         .register()?;
 
