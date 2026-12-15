@@ -77,8 +77,12 @@ struct Options {
 enum Output {
     /// Print them to stdout.
     DryRun,
-    /// Send them to niri over this IPC connection.
-    Niri(UnixStream),
+    /// Send them to niri over this non-blocking IPC connection.
+    Niri {
+        socket: UnixStream,
+        /// Requests that niri hasn't accepted yet, kept whole so that lines never get cut.
+        pending: Vec<u8>,
+    },
 }
 
 /// Lets the PipeWire data thread wake the main loop when sound starts while it sleeps.
@@ -236,9 +240,14 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         (Output::DryRun, None)
     } else {
         let socket = UnixStream::connect(&socket_path)?;
-        socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+        // Never block on niri: if it is busy, updates wait and get coalesced into newer ones.
+        socket.set_nonblocking(true)?;
         let replies = socket.try_clone()?;
-        (Output::Niri(socket), Some(replies))
+        let output = Output::Niri {
+            socket,
+            pending: Vec::new(),
+        };
+        (output, Some(replies))
     };
 
     pw::init();
@@ -423,6 +432,7 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
 
     let mut state = state.borrow_mut();
     state.clear_all_levels();
+    state.flush_before_exit();
     // Disconnect monitors and drop proxies while the core is still alive.
     state.streams.clear();
     state.clients.clear();
@@ -720,6 +730,10 @@ impl State {
             }
         }
 
+        // If niri hasn't taken the previous updates yet, don't queue more: the levels keep
+        // changing, and the latest ones go out once it catches up.
+        let can_send = self.flush();
+
         let dt = 1. / self.opts.rate;
         let show_peak = self.hold_ticks > 0;
         let mut updates = Vec::new();
@@ -765,17 +779,19 @@ impl State {
             let changed = (value.0 - sent_level).abs() >= LEVEL_STEP
                 || (value.1 - sent_peak).abs() >= LEVEL_STEP
                 || (silent && level.sent != (0., 0.));
-            if changed {
+            if changed && can_send {
                 level.sent = value;
                 updates.push((*window, value));
             }
 
-            !silent
+            // Keep silent windows until their 0 is sent.
+            !silent || level.sent != (0., 0.)
         });
 
         for (window, (level, peak)) in updates {
             self.send(window, level, peak);
         }
+        self.flush();
 
         if self.levels.is_empty() {
             // Everything is silent: sleep until a monitor hears sound.
@@ -784,6 +800,7 @@ impl State {
         self.update_timer();
     }
 
+    /// Queues a level update; `flush()` sends it.
     fn send(&mut self, window: u64, level: f64, peak: f64) {
         match &mut self.output {
             Output::DryRun => {
@@ -795,22 +812,56 @@ impl State {
                     .unwrap_or_default();
                 println!("window {window} ({app_id}) level {level:.3} peak {peak:.3}");
             }
-            Output::Niri(socket) => {
+            Output::Niri { pending, .. } => {
                 let request = serde_json::json!({
                     "Action": {
                         "SetWindowBorderLevel": { "id": window, "level": level, "peak": peak }
                     }
                 });
-                let mut line = request.to_string();
-                line.push('\n');
-                if let Err(err) = socket.write_all(line.as_bytes()) {
+                serde_json::to_writer(&mut *pending, &request).unwrap();
+                pending.push(b'\n');
+            }
+        }
+    }
+
+    /// Writes as much of the queued updates as niri takes without blocking. Returns whether
+    /// everything was written.
+    fn flush(&mut self) -> bool {
+        let Output::Niri { socket, pending } = &mut self.output else {
+            return true;
+        };
+        while !pending.is_empty() {
+            match socket.write(pending) {
+                Ok(n) => {
+                    pending.drain(..n);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(err) => {
                     if !self.failed {
                         eprintln!("niri-vu: error sending to niri: {err}");
                         self.failed = true;
                         self.main_loop.quit();
                     }
+                    pending.clear();
+                    return false;
                 }
             }
+        }
+        true
+    }
+
+    /// Sends the remaining updates, such as the final zero levels, waiting a little for niri.
+    fn flush_before_exit(&mut self) {
+        if let Output::Niri { socket, pending } = &mut self.output {
+            if socket.set_nonblocking(false).is_ok()
+                && socket
+                    .set_write_timeout(Some(Duration::from_millis(500)))
+                    .is_ok()
+            {
+                let _ = socket.write_all(pending);
+            }
+            pending.clear();
         }
     }
 }
