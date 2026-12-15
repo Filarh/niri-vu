@@ -479,7 +479,8 @@ impl Ink {
 
         // Blots: soft-edged metaballs that swell with their band.
         for band in 0..ALL {
-            let level = self.fast[band];
+            // Contrast: quieter bands stay small, loud ones swell into each other.
+            let level = self.fast[band] * self.fast[band];
             if level < 0.01 {
                 continue;
             }
