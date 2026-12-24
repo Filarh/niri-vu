@@ -127,6 +127,8 @@ struct Inner {
     registry: Option<(RegistryRc, RegistryListener)>,
     streams: HashMap<u32, PlaybackStream>,
     clients: HashMap<u32, PwClient>,
+    // Registry metadata only. Clients without playback must never be bound.
+    pending_clients: HashMap<u32, GlobalObject<&'static DictRef>>,
     generation: u64,
     windows_by_pid: HashMap<u32, Vec<u64>>,
     /// Monitor streams without a window too, for the bar.
@@ -148,6 +150,7 @@ impl PipeWireSource {
                 registry: None,
                 streams: HashMap::new(),
                 clients: HashMap::new(),
+                pending_clients: HashMap::new(),
                 generation: 0,
                 windows_by_pid: HashMap::new(),
                 monitor_all,
@@ -182,7 +185,25 @@ impl PipeWireSource {
                     ObjectType::Node if media_class == Some("Stream/Output/Audio") => {
                         add_stream(&inner, &registry, global);
                     }
-                    ObjectType::Client => add_client(&inner, &registry, global),
+                    ObjectType::Client => {
+                        let mut state = inner.borrow_mut();
+                        state.clients.remove(&global.id);
+                        state.pending_clients.insert(
+                            global.id,
+                            GlobalObject {
+                                id: global.id,
+                                permissions: global.permissions,
+                                type_: global.type_.clone(),
+                                version: global.version,
+                                props: None,
+                            },
+                        );
+                        let needed = state.streams.values().any(|s| s.client == Some(global.id));
+                        drop(state);
+                        if needed {
+                            bind_playback_client(&inner, global.id);
+                        }
+                    }
                     _ => (),
                 }
             })
@@ -206,6 +227,7 @@ impl PipeWireSource {
             let mut inner = self.inner.borrow_mut();
             inner.registry = None;
             inner.clients.clear();
+            inner.pending_clients.clear();
             inner.streams.clear();
             inner.changed();
         }
@@ -230,6 +252,7 @@ impl PipeWireSource {
         let mut inner = self.inner.borrow_mut();
         inner.streams.clear();
         inner.clients.clear();
+        inner.pending_clients.clear();
         inner.registry = None;
     }
 }
@@ -294,6 +317,10 @@ fn add_stream(inner: &Rc<RefCell<Inner>>, registry: &RegistryRc, global: &Global
         .info(move |info| {
             if let Some(inner) = weak.upgrade() {
                 inner.borrow_mut().on_stream_info(id, generation, info);
+                let client = inner.borrow().streams.get(&id).and_then(|s| s.client);
+                if let Some(client) = client {
+                    bind_playback_client(&inner, client);
+                }
             }
         })
         .register();
@@ -319,16 +346,25 @@ fn add_stream(inner: &Rc<RefCell<Inner>>, registry: &RegistryRc, global: &Global
     }
 }
 
-fn add_client(inner: &Rc<RefCell<Inner>>, registry: &RegistryRc, global: &GlobalObject<&DictRef>) {
-    let proxy: Client = match registry.bind(global) {
+fn bind_playback_client(inner: &Rc<RefCell<Inner>>, id: u32) {
+    let binding = {
+        let mut state = inner.borrow_mut();
+        let Some(global) = state.pending_clients.remove(&id) else {
+            return;
+        };
+        let Some((registry, _)) = &state.registry else {
+            return;
+        };
+        registry.bind(&global)
+    };
+    let proxy: Client = match binding {
         Ok(proxy) => proxy,
         Err(err) => {
-            eprintln!("niri-vu: error binding client {}: {err}", global.id);
+            eprintln!("niri-vu: error binding client {id}: {err}");
             return;
         }
     };
 
-    let id = global.id;
     let generation = inner.borrow_mut().next_generation();
     let weak = Rc::downgrade(inner);
     let listener = proxy
@@ -423,6 +459,7 @@ impl Inner {
     }
 
     fn remove_global(&mut self, id: u32) {
+        self.pending_clients.remove(&id);
         self.clients.remove(&id);
         if self.streams.remove(&id).is_some() {
             self.changed();

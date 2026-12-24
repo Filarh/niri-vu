@@ -10,6 +10,8 @@ pub const MAX_DROPLETS: usize = 32;
 
 /// Time constants of the blot envelopes, in seconds.
 const RELEASE: f64 = 0.16;
+const PRESSURE: f64 = 0.026;
+const TILT: f64 = 0.085;
 const SLOW: f64 = 0.2;
 
 /// How far a band must jump above its slow envelope to splash droplets.
@@ -36,6 +38,8 @@ pub struct Droplet {
 pub struct BarFrame {
     /// Size of each band's blot in [0, 1], laid out like `blot_x()`.
     pub blots: [f32; ALL],
+    /// Signed brush tilt per band, eased towards a fresh angle on hits.
+    pub tilt: [f32; ALL],
     pub droplets: [Droplet; MAX_DROPLETS],
     pub droplet_count: usize,
 }
@@ -43,6 +47,7 @@ pub struct BarFrame {
 impl BarFrame {
     pub const DRY: Self = Self {
         blots: [0.; ALL],
+        tilt: [0.; ALL],
         droplets: [Droplet {
             x: 0.,
             y: 0.,
@@ -72,10 +77,46 @@ pub fn blot_x(band: usize) -> f32 {
     }
 }
 
+/// Point where a loaded brush touches the paper and where splashes originate.
+/// The base position stays put between hits. Both the meter and renderer
+/// apply the same tilt to it so droplets detach from the painted mark.
+#[derive(Clone, Copy)]
+pub struct BrushAnchor {
+    pub x: f32,
+    pub y: f32,
+    pub dir: f32,
+}
+
+impl BrushAnchor {
+    pub fn new(band: usize) -> Self {
+        let mut rng = Rng::new(157 + band as u64);
+        let x = blot_x(band) + (rng.next() as f32 - 0.5) * 0.45 / ALL as f32;
+        let y = 0.24 + 0.52 * rng.next() as f32;
+        // Let the two bass strokes fan away from the clock.
+        let dir = match band {
+            0 => -1.,
+            BANDS => 1.,
+            _ if rng.next() > 0.5 => 1.,
+            _ => -1.,
+        };
+        Self { x, y, dir }
+    }
+
+    pub fn tilted(self, tilt: f32) -> Self {
+        Self {
+            x: self.x + tilt * 0.22 / ALL as f32,
+            y: self.y + tilt * 0.14,
+            dir: self.dir,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Splash {
     x: f32,
     y: f32,
+    dx: f32,
+    dy: f32,
     radius: f32,
     age: f64,
 }
@@ -83,10 +124,15 @@ struct Splash {
 pub struct BarMeter {
     fast: [f64; ALL],
     slow: [f64; ALL],
+    pressure: [f64; ALL],
+    tilt: [f32; ALL],
+    target_tilt: [f32; ALL],
+    cooldown: [f64; ALL],
     splashes: [Option<Splash>; MAX_DROPLETS],
-    next_splash: usize,
     release: f64,
     slow_coefficient: f64,
+    pressure_coefficient: f64,
+    tilt_coefficient: f32,
     dt: f64,
     contrast: Contrast,
 }
@@ -96,10 +142,15 @@ impl BarMeter {
         Self {
             fast: [0.; ALL],
             slow: [0.; ALL],
+            pressure: [0.; ALL],
+            tilt: [0.; ALL],
+            target_tilt: [0.; ALL],
+            cooldown: [0.; ALL],
             splashes: [None; MAX_DROPLETS],
-            next_splash: 0,
             release: 1. - (-dt / RELEASE).exp(),
             slow_coefficient: 1. - (-dt / SLOW).exp(),
+            pressure_coefficient: 1. - (-dt / PRESSURE).exp(),
+            tilt_coefficient: (1. - (-dt / TILT).exp()) as f32,
             dt,
             contrast: Contrast::new(dt),
         }
@@ -107,35 +158,6 @@ impl BarMeter {
 
     /// Advances by one tick towards the band levels of everything playing.
     pub fn step(&mut self, bands: &[f64; ALL], rng: &mut Rng) {
-        for band in 0..ALL {
-            let fast = &mut self.fast[band];
-            if bands[band] >= *fast {
-                *fast = bands[band];
-            } else {
-                *fast += (bands[band] - *fast) * self.release;
-            }
-            let fast = *fast;
-            let onset = fast - self.slow[band];
-            self.slow[band] += (fast - self.slow[band]) * self.slow_coefficient;
-
-            if onset > ONSET {
-                // Splash a few droplets around the blot.
-                let count = (1 + (onset * 8.) as usize).min(4);
-                let spread = 1. / BANDS as f32;
-                for _ in 0..count {
-                    let splash = Splash {
-                        x: blot_x(band) + (rng.next() as f32 - 0.5) * spread,
-                        y: rng.next() as f32,
-                        radius: 0.05 + rng.next() as f32 * (0.06 + 0.12 * onset as f32),
-                        age: 0.,
-                    };
-                    self.add_splash(splash);
-                }
-            }
-        }
-
-        self.contrast.update(&self.fast);
-
         for slot in &mut self.splashes {
             if let Some(splash) = slot {
                 splash.age += self.dt;
@@ -144,36 +166,79 @@ impl BarMeter {
                 }
             }
         }
+
+        // A broadband attack can light up all 24 bands. Only the strongest
+        // new accent per channel throws ink, and sustained notes never retrigger.
+        let mut accents = [(0, 0.); ALL / BANDS];
+        for (band, &input) in bands.iter().enumerate() {
+            let rise = input - self.fast[band];
+            let fast = if rise >= 0. {
+                input
+            } else {
+                self.fast[band] + rise * self.release
+            };
+            self.fast[band] = fast;
+            let onset = fast - self.slow[band];
+            self.slow[band] += onset * self.slow_coefficient;
+            self.cooldown[band] = (self.cooldown[band] - self.dt).max(0.);
+            if rise > 0.035 && onset > ONSET && self.cooldown[band] == 0. {
+                let accent = &mut accents[band / BANDS];
+                if onset > accent.1 {
+                    *accent = (band, onset);
+                }
+                self.target_tilt[band] = rng.next() as f32 * 2. - 1.;
+                self.cooldown[band] = 0.12;
+            }
+            self.tilt[band] += (self.target_tilt[band] - self.tilt[band]) * self.tilt_coefficient;
+        }
+        for (band, onset) in accents {
+            if onset > 0. {
+                self.splash(band, onset as f32, rng);
+            }
+        }
+
+        // Keep the envelope's instant attack for detecting hits. Ease the
+        // visible pigment into the paper over the first few display ticks.
+        self.contrast.update(&self.fast);
+        for (band, pressure) in self.pressure.iter_mut().enumerate() {
+            let level = self.fast[band];
+            let target = self.contrast.apply_with_body(band, level, 0.38) * (0.65 + level * 0.35);
+            *pressure += (target - *pressure) * self.pressure_coefficient;
+        }
     }
 
-    fn add_splash(&mut self, splash: Splash) {
-        let slot = self
-            .splashes
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or_else(|| {
-                let oldest = self.next_splash;
-                self.next_splash = (self.next_splash + 1) % MAX_DROPLETS;
-                oldest
+    fn splash(&mut self, band: usize, onset: f32, rng: &mut Rng) {
+        let root = BrushAnchor::new(band).tilted(self.tilt[band]);
+        let count = if onset > 0.3 { 3 } else { 2 };
+        let dy = if root.y < 0.5 { 1. } else { -1. };
+        for slot in self.splashes.iter_mut().filter(|s| s.is_none()).take(count) {
+            *slot = Some(Splash {
+                x: root.x,
+                y: root.y,
+                dx: -root.dir * (0.35 + rng.next() as f32 * 0.82) / ALL as f32,
+                dy: dy * (rng.next() as f32 - 0.25) * 0.88,
+                radius: 0.034 + rng.next() as f32 * (0.034 + 0.021 * onset),
+                age: 0.,
             });
-        self.splashes[slot] = Some(splash);
+        }
     }
 
     pub fn frame(&self) -> BarFrame {
         let mut frame = BarFrame::DRY;
-        for (band, (blot, fast)) in frame.blots.iter_mut().zip(self.fast).enumerate() {
-            // Contrast: every band swells on its own peaks.
-            if fast >= DRY {
-                *blot = self.contrast.apply_with_body(band, fast, 0.3) as f32;
+        for (band, &pressure) in self.pressure.iter().enumerate() {
+            if pressure >= DRY {
+                frame.blots[band] = pressure as f32;
+                frame.tilt[band] = self.tilt[band];
             }
         }
         for splash in self.splashes.iter().flatten() {
             let t = (splash.age / DROPLET_LIFE) as f32;
+            let travel = t * (2. - t);
             frame.droplets[frame.droplet_count] = Droplet {
-                x: splash.x,
-                y: splash.y,
-                radius: splash.radius * (1. + 0.6 * t),
-                alpha: 1. - t,
+                x: splash.x + splash.dx * travel,
+                y: splash.y + splash.dy * travel - 0.45 * t * (1. - t),
+                radius: splash.radius * (1. - 0.3 * t),
+                alpha: 1. - t * t,
             };
             frame.droplet_count += 1;
         }
@@ -202,11 +267,74 @@ mod tests {
         meter.step(&bands, &mut rng);
         let frame = meter.frame();
         assert!(frame.droplet_count > 0);
-        assert_eq!(frame.blots[BANDS], 1.);
+        assert!((0.3..0.7).contains(&frame.blots[BANDS]));
 
         for _ in 0..120 {
             meter.step(&[0.; ALL], &mut rng);
         }
         assert!(meter.frame().is_dry());
+    }
+
+    #[test]
+    fn a_sustained_note_settles_after_one_splash() {
+        let mut meter = BarMeter::new(1. / 60.);
+        let mut rng = Rng::new(41);
+        let bands = [1.; ALL];
+        meter.step(&bands, &mut rng);
+        let hit = meter.frame();
+        // At most one group of three droplets per stereo channel, even on a broadband hit.
+        assert!((1..=6).contains(&hit.droplet_count));
+        for _ in 0..6 {
+            meter.step(&bands, &mut rng);
+        }
+        let flying = meter.frame();
+        assert!(flying.blots[0] > 0.95);
+        assert_eq!(hit.droplet_count, flying.droplet_count);
+        for (start, now) in hit.droplets().iter().zip(flying.droplets()) {
+            assert_ne!(now.x, start.x);
+            assert!(now.radius < start.radius);
+            assert!(now.alpha < start.alpha);
+        }
+
+        for _ in 0..60 {
+            meter.step(&bands, &mut rng);
+        }
+        let settled = meter.frame();
+        assert!(settled.droplets().is_empty());
+        for _ in 0..60 {
+            meter.step(&bands, &mut rng);
+        }
+        let held = meter.frame();
+        assert!(held.droplets().is_empty());
+        assert_eq!(settled.blots, held.blots);
+        assert!(settled
+            .tilt
+            .iter()
+            .zip(held.tilt)
+            .all(|(a, b)| (a - b).abs() < 1e-5));
+    }
+
+    #[test]
+    fn another_hit_changes_the_stroke_and_leaves_other_bands_dry() {
+        let mut meter = BarMeter::new(1. / 60.);
+        let mut rng = Rng::new(12);
+        let mut bands = [0.; ALL];
+        bands[5] = 0.85;
+        meter.step(&bands, &mut rng);
+        for _ in 0..60 {
+            meter.step(&[0.; ALL], &mut rng);
+        }
+        let first = meter.tilt[5];
+        for _ in 0..6 {
+            meter.step(&bands, &mut rng);
+        }
+        let frame = meter.frame();
+        assert_ne!(first, frame.tilt[5]);
+        assert!(frame.blots[5] > 0.8);
+        assert!(frame
+            .blots
+            .iter()
+            .enumerate()
+            .all(|(i, &x)| i == 5 || x == 0.));
     }
 }

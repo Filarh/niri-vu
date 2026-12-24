@@ -22,7 +22,7 @@ use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandl
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::domain::bar::{blot_x, BarFrame};
+use crate::domain::bar::{BarFrame, BrushAnchor};
 use crate::domain::spectrum::ALL;
 use crate::ports::BarSink;
 
@@ -76,7 +76,6 @@ struct Surface {
 /// Two shared-memory buffers, so one can be drawn while the compositor reads the other.
 struct Buffers {
     file: File,
-    _pool: wl_shm_pool::WlShmPool,
     buffers: [wl_buffer::WlBuffer; 2],
     busy: [bool; 2],
     width: usize,
@@ -181,9 +180,9 @@ impl BarSink for LayerShellBar {
         if surface.latest.is_none() && !worth_drawing(frame, &surface.drawn) {
             return;
         }
-        if surface.drawn.is_dry() && !frame.is_dry() {
-            // Ink starts: pick up theme changes.
-            surface.ink.palette = Palette::load(&surface.opts.colors);
+        if !frame.is_dry() && surface.latest.as_ref().unwrap_or(&surface.drawn).is_dry() {
+            // Reload once on the transition, even when the first wet frame is waiting for a buffer.
+            surface.ink.pigment = Palette::load(&surface.opts.colors).ramp();
         }
         surface.latest = Some(frame.clone());
         if !surface.frame_pending {
@@ -298,9 +297,10 @@ impl Buffers {
             )
         });
 
+        pool.destroy();
+
         Ok(Self {
             file,
-            _pool: pool,
             buffers,
             busy: [false; 2],
             width,
@@ -320,9 +320,9 @@ impl Drop for Buffers {
 /// Colors of the ink, in linear light.
 #[derive(Clone, Copy)]
 struct Palette {
-    /// Wet halo around the blots.
+    /// Main pigment, bright on a dark theme and deep on a light theme.
     halo: [f32; 3],
-    /// The blots.
+    /// Dilute wash.
     body: [f32; 3],
     /// Hot cores of loud blots.
     core: [f32; 3],
@@ -368,37 +368,59 @@ fn srgb(hex: u32) -> [f32; 3] {
     [16, 8, 0].map(|shift| (((hex >> shift) & 0xff) as f32 / 255.).powf(2.2))
 }
 
-/// Size of the linear-to-sRGB lookup table.
-const LUT: usize = 1024;
+/// A brush mark has a loaded heel and a much longer, thinning end. Vary the
+/// rake and the bend as well as the pressure, even on a mono signal.
+struct Stroke {
+    root: BrushAnchor,
+    reach: f32,
+    weight: f32,
+    rake: f32,
+    bend: f32,
+}
+
+impl Stroke {
+    fn new(band: usize) -> Self {
+        let mut rng = crate::domain::rng::Rng::new(595 + band as u64);
+        let mut sample = || rng.next() as f32;
+        Self {
+            root: BrushAnchor::new(band),
+            reach: 0.69 + sample() * 1.02,
+            weight: 0.6 + sample() * 0.65,
+            rake: (sample() - 0.5) * 0.68,
+            bend: (sample() - 0.5) * 0.66,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Paper {
+    grain: f32,
+    fibers: f32,
+    mask: f32,
+}
 
 /// The renderer: buffers allocated once per size, reused every frame.
 struct Ink {
-    palette: Palette,
     width: usize,
     height: usize,
-    /// Paper fibers, which roughen the edges of the ink.
-    noise: Vec<f32>,
+    strokes: [Stroke; ALL],
+    paper: Vec<Paper>,
     field: Vec<f32>,
-    /// Coverage of the bar's rounded shape.
-    mask: Vec<f32>,
     pixels: Vec<u8>,
-    /// Linear light to sRGB in [0, 1].
-    to_srgb: Vec<f32>,
+    /// Premultiplied BGRA at each ink density. Rebuilt only on a palette change.
+    pigment: [[f32; 4]; 256],
 }
 
 impl Ink {
     fn new(palette: Palette) -> Self {
         Self {
-            palette,
             width: 0,
             height: 0,
-            noise: Vec::new(),
+            strokes: std::array::from_fn(Stroke::new),
+            paper: Vec::new(),
             field: Vec::new(),
-            mask: Vec::new(),
             pixels: Vec::new(),
-            to_srgb: (0..=LUT)
-                .map(|i| (i as f32 / LUT as f32).powf(1. / 2.2))
-                .collect(),
+            pigment: palette.ramp(),
         }
     }
 
@@ -410,15 +432,7 @@ impl Ink {
         self.height = height;
         self.field = vec![0.; width * height];
         self.pixels = vec![0; width * height * 4];
-
         let (w, h) = (width as f32, height as f32);
-        self.mask = (0..width * height)
-            .map(|i| {
-                let (x, y) = ((i % width) as f32 + 0.5, (i / width) as f32 + 0.5);
-                rounded_mask(x, y, w, h, radius)
-            })
-            .collect();
-
         // Value noise stretched along the bar, at two scales.
         let hash = |x: i32, y: i32| {
             let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841);
@@ -434,10 +448,17 @@ impl Ink {
             let b = hash(xi, yi + 1) + (hash(xi + 1, yi + 1) - hash(xi, yi + 1)) * tx;
             a + (b - a) * ty
         };
-        self.noise = (0..width * height)
+
+        self.paper = (0..width * height)
             .map(|i| {
-                let (x, y) = ((i % width) as f32, (i / width) as f32);
-                (value(x / 7., y / 2.5) * 0.65 + value(x / 2., y / 1.2) * 0.35) - 0.5
+                let (x, y) = ((i % width) as f32 + 0.5, (i / width) as f32 + 0.5);
+                let warp = value(x / 13., y / 7.);
+                let fibers = value(x / 8., y + 3. * warp);
+                Paper {
+                    grain: (value(x / 4., y / 2.5) - 0.5) * 0.93 + (value(x, y) - 0.5) * 0.64,
+                    fibers: smoothstep(0.54, 0.8, fibers),
+                    mask: rounded_mask(x, y, w, h, radius),
+                }
             })
             .collect();
     }
@@ -452,82 +473,110 @@ impl Ink {
         alpha: f32,
     ) -> &[u8] {
         self.resize(width, height, radius);
-        self.field.fill(0.);
         self.pixels.fill(0);
         if frame.is_dry() {
             return &self.pixels;
         }
+        self.field.fill(0.);
 
         let (w, h) = (width as f32, height as f32);
         let spacing = w / ALL as f32;
-
-        // Blots: soft-edged metaballs that swell with their band.
-        for (band, &level) in frame.blots.iter().enumerate() {
-            if level < 0.01 {
+        for ((stroke, &level), &tilt) in self.strokes.iter().zip(&frame.blots).zip(&frame.tilt) {
+            if level == 0. {
                 continue;
             }
-            let cx = blot_x(band) * w;
-            // Distinct blots, which only touch when loud.
-            let rx = spacing * (0.3 + 1.0 * level);
-            let ry = 1. + level * h * 0.9;
-            splat(
-                &mut self.field,
-                width,
-                height,
-                cx,
-                h / 2.,
-                rx,
-                ry,
-                0.55 + 0.7 * level,
-            );
+            let root = stroke.root.tilted(tilt);
+            let cx = root.x * w;
+            let cy = root.y * h;
+            let reach = spacing * (0.34 + level * 0.72) * (stroke.reach - 0.36 * tilt);
+            let heel = spacing * (0.11 + level * 0.30);
+            let radius = h * (0.105 + 0.32 * level) * stroke.weight;
+            // Retain the midtones and fade the last trace smoothly to zero.
+            let density = level.sqrt().min(4. * level) * (0.98 + stroke.weight * 0.45);
+            let (left, right) = if root.dir > 0. {
+                (heel, reach)
+            } else {
+                (reach, heel)
+            };
+            let x0 = (cx - left).floor().max(0.) as usize;
+            let x1 = ((cx + right).ceil() as usize).min(width);
+            for x in x0..x1 {
+                let dx = root.dir * (x as f32 + 0.5 - cx);
+                let t = dx / if dx > 0. { reach } else { heel };
+                if t.abs() > 1. {
+                    continue;
+                }
+                // Keep the heel broad while the tip curves away from it.
+                let along = if t < 0. { t * 0.3 } else { t };
+                let center = cy
+                    + h * ((stroke.rake - tilt * 0.5) * along + stroke.bend * along * along)
+                        * (0.32 + 0.68 * level);
+                let spread = radius * (1. - along * (0.55 + tilt * 0.27));
+                let y0 = (center - spread * 1.25).floor().max(0.) as usize;
+                let y1 = ((center + spread * 1.25).ceil() as usize).min(height);
+                let load = 1. - t * t * (1. - 0.12 * along);
+                for y in y0..y1 {
+                    let i = y * width + x;
+                    let paper = self.paper[i];
+                    let v = (y as f32 + 0.5 - center) / spread;
+                    let pressure = load - v * v + paper.grain * (0.9 + along * 0.3);
+                    // Fibers pull pigment out once. Adjacent strokes can touch
+                    // without their faint edges adding up to a solid ribbon.
+                    let deposit = pressure * (1. - 0.84 * paper.fibers) * density;
+                    self.field[i] = self.field[i].max(deposit);
+                }
+            }
         }
 
-        // Droplets: small, fading.
+        // A droplet doesn't have bristle gaps, even when it lands on dry paper.
         for droplet in frame.droplets() {
             let r = droplet.radius * h;
-            splat(
-                &mut self.field,
-                width,
-                height,
-                droplet.x * w,
-                droplet.y * h,
-                r,
-                r,
-                1.1 * droplet.alpha,
-            );
+            let cx = droplet.x * w;
+            let cy = droplet.y * h;
+            let x0 = (cx - r - 0.5).max(0.) as usize;
+            let x1 = ((cx + r + 0.5).ceil() as usize).min(width);
+            let y0 = (cy - r - 0.5).max(0.) as usize;
+            let y1 = ((cy + r + 0.5).ceil() as usize).min(height);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let d2 = (x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2);
+                    let deposit = (r + 0.5 - d2.sqrt()).min(1.) * droplet.alpha * 1.65;
+                    let f = &mut self.field[y * width + x];
+                    *f = f.max(deposit);
+                }
+            }
         }
 
-        let Palette { halo, body, core } = self.palette;
-        let lut = |c: f32| self.to_srgb[((c.clamp(0., 1.) * LUT as f32) as usize).min(LUT)];
-        for (i, &f) in self.field.iter().enumerate() {
-            if f <= 0.02 {
+        for ((out, paper), &f) in self
+            .pixels
+            .chunks_exact_mut(4)
+            .zip(&self.paper)
+            .zip(&self.field)
+        {
+            if f < 0.02 {
                 continue;
             }
-            // The paper only roughens edges of ink that is there.
-            let v = f + self.noise[i] * 0.3 * (f * 4.).min(1.);
-            if v <= 0.1 {
-                continue;
-            }
-
-            // A faint wet halo, the blot with a crisp but ragged edge, and hot cores.
-            let wet = smoothstep(0.1, 0.38, v) * 0.25;
-            let blot = smoothstep(0.38, 0.5, v);
-            let hot = smoothstep(0.95, 1.6, v);
-            let a = wet.max(blot * 0.75) * alpha * self.mask[i];
-            if a <= 0. {
-                continue;
-            }
-            let rgb = mix3(mix3(halo, body, blot), core, hot * 0.6);
-
-            // ARGB8888 is B, G, R, A in memory on little-endian, premultiplied.
-            let out = &mut self.pixels[i * 4..i * 4 + 4];
-            out[0] = (lut(rgb[2]) * a * 255. + 0.5) as u8;
-            out[1] = (lut(rgb[1]) * a * 255. + 0.5) as u8;
-            out[2] = (lut(rgb[0]) * a * 255. + 0.5) as u8;
-            out[3] = (a * 255. + 0.5) as u8;
+            let color = self.pigment[((f * 170.) as usize).min(255)];
+            let a = alpha * paper.mask;
+            out.copy_from_slice(&color.map(|c| (c * a + 0.5) as u8));
         }
-
         &self.pixels
+    }
+}
+
+impl Palette {
+    fn ramp(self) -> [[f32; 4]; 256] {
+        std::array::from_fn(|i| {
+            let density = i as f32 / 170.;
+            let wash = mix3(
+                self.body,
+                self.halo,
+                0.11 + smoothstep(0.10, 1.05, density) * 0.76,
+            );
+            let [r, g, b] = mix3(wash, self.core, smoothstep(0.98, 1.43, density) * 0.85);
+            let a = (smoothstep(0.02, 0.72, density) * 0.65 + density.min(1.) * 0.35) * 255.;
+            [b, g, r, 1.].map(|v| v.powf(1. / 2.2) * a)
+        })
     }
 }
 
@@ -545,38 +594,11 @@ fn worth_drawing(frame: &BarFrame, drawn: &BarFrame) -> bool {
             .iter()
             .zip(&drawn.blots)
             .any(|(a, b)| (a - b).abs() >= BLOT_STEP)
-}
-
-/// Adds an elliptic metaball to the field.
-#[allow(clippy::too_many_arguments)]
-fn splat(
-    field: &mut [f32],
-    width: usize,
-    height: usize,
-    cx: f32,
-    cy: f32,
-    rx: f32,
-    ry: f32,
-    strength: f32,
-) {
-    if rx <= 0. || ry <= 0. {
-        return;
-    }
-    let x0 = (cx - rx).floor().max(0.) as usize;
-    let x1 = ((cx + rx).ceil().max(0.) as usize).min(width);
-    let y0 = (cy - ry).floor().max(0.) as usize;
-    let y1 = ((cy + ry).ceil().max(0.) as usize).min(height);
-    for y in y0..y1 {
-        let dy = (y as f32 + 0.5 - cy) / ry;
-        let row = &mut field[y * width..(y + 1) * width];
-        for (x, f) in row.iter_mut().enumerate().take(x1).skip(x0) {
-            let dx = (x as f32 + 0.5 - cx) / rx;
-            let q = dx * dx + dy * dy;
-            if q < 1. {
-                *f += strength * (1. - q) * (1. - q);
-            }
-        }
-    }
+        || frame
+            .tilt
+            .iter()
+            .zip(&drawn.tilt)
+            .any(|(a, b)| (a - b).abs() >= 0.07)
 }
 
 /// Coverage of a rounded rectangle the size of the bar.
@@ -640,7 +662,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Surface {
 impl Dispatch<wl_buffer::WlBuffer, usize> for Surface {
     fn event(
         state: &mut Self,
-        _: &wl_buffer::WlBuffer,
+        buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
         slot: &usize,
         _: &Connection,
@@ -648,7 +670,13 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for Surface {
     ) {
         if let wl_buffer::Event::Release = event {
             if let Some(buffers) = &mut state.buffers {
+                if &buffers.buffers[*slot] != buffer {
+                    return;
+                }
                 buffers.busy[*slot] = false;
+                if !state.frame_pending {
+                    state.draw();
+                }
             }
         }
     }
@@ -683,7 +711,7 @@ delegate_noop!(Surface: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::bar::Droplet;
+    use crate::domain::bar::{blot_x, Droplet};
     use crate::domain::spectrum::BANDS;
 
     fn ink() -> Ink {
@@ -698,6 +726,43 @@ mod tests {
     }
 
     #[test]
+    fn ink_gets_denser_towards_the_core_without_hollow_rings() {
+        let ink = ink();
+        for pair in ink.pigment.windows(2) {
+            assert!(pair[0][3] <= pair[1][3]);
+        }
+        assert!(ink.pigment[255][3] > 250.);
+    }
+
+    #[test]
+    fn broadband_ink_leaves_gaps_and_clears_the_same_buffer() {
+        let mut ink = ink();
+        let mut frame = BarFrame::DRY;
+        frame.blots.fill(0.8);
+        let pixels = ink.render(&frame, 450, 12, 5.7, 0.8);
+        let storage = pixels.as_ptr();
+        assert!(pixels
+            .chunks_exact(4)
+            .all(|p| p[..3].iter().all(|&c| c <= p[3])));
+        let mut lit = 0;
+        let mut gaps = 0;
+        for x in 0..450 {
+            let peak = (0..12)
+                .map(|y| pixels[(y * 450 + x) * 4 + 3])
+                .max()
+                .unwrap();
+            lit += usize::from(peak >= 140);
+            gaps += usize::from(peak < 20);
+        }
+        assert!(lit > 100, "weak ink, {lit} lit columns");
+        assert!(gaps > 20, "continuous ribbon, {gaps} faint columns");
+
+        let dry = ink.render(&BarFrame::DRY, 450, 12, 5.7, 0.8);
+        assert_eq!(storage, dry.as_ptr());
+        assert!(dry.iter().all(|p| *p == 0));
+    }
+
+    #[test]
     fn loud_bass_inks_the_middle_but_not_the_rounded_corners() {
         let mut ink = ink();
         let mut frame = BarFrame::DRY;
@@ -705,9 +770,25 @@ mod tests {
         frame.blots[BANDS] = 1.;
         let pixels = ink.render(&frame, 200, 17, 8.5, 0.8).to_vec();
         let alpha = |x: usize, y: usize| pixels[(y * 200 + x) * 4 + 3];
-        assert!(alpha(100, 8) > 100);
+        // Bass straddles the midpoint. A single pixel between bands can be dry.
+        for band in [0, BANDS] {
+            let x = (blot_x(band) * 200.) as usize;
+            assert!((6..=10).any(|y| alpha(x, y) > 100));
+        }
         assert_eq!(alpha(0, 0), 0);
         assert_eq!(alpha(199, 16), 0);
+    }
+
+    #[test]
+    fn moderate_bass_keeps_the_two_channels_separate() {
+        let mut ink = ink();
+        let mut frame = BarFrame::DRY;
+        frame.blots[0] = 0.5;
+        frame.blots[BANDS] = 0.5;
+        let pixels = ink.render(&frame, 480, 34, 17., 0.8);
+        let visible = |x: usize| (0..34).any(|y| pixels[(y * 480 + x) * 4 + 3] > 0);
+        assert!(visible(230) && visible(250));
+        assert!(!visible(240));
     }
 
     #[test]
@@ -731,6 +812,9 @@ mod tests {
         let mut b = a.clone();
         b.blots[3] = 0.51;
         assert!(!worth_drawing(&b, &a));
+        b.tilt[3] = 0.1;
+        assert!(worth_drawing(&b, &a));
+        b.tilt[3] = 0.;
         b.blots[3] = 0.55;
         assert!(worth_drawing(&b, &a));
         assert!(worth_drawing(&BarFrame::DRY, &a));
@@ -760,16 +844,23 @@ mod bench {
         let mut frame = BarFrame::DRY;
         frame.blots = [0.8; ALL];
         frame.droplet_count = 20;
+        for (i, drop) in frame.droplets[..frame.droplet_count].iter_mut().enumerate() {
+            drop.x = (i as f32 + 0.5) / 20.;
+            drop.y = if i % 2 == 0 { 0.25 } else { 0.75 };
+            drop.radius = 0.075;
+            drop.alpha = 0.85;
+        }
+        ink.render(&frame, 450, 12, 5.7, 0.8);
         let start = std::time::Instant::now();
-        let n = 600;
+        let n = 3000;
         for i in 0..n {
             frame.blots[i % ALL] = (i % 10) as f32 / 10.;
-            ink.render(&frame, 450, 12, 5.7, 0.8);
+            std::hint::black_box(ink.render(&frame, 450, 12, 5.7, 0.8));
         }
         let per = start.elapsed() / n as u32;
         println!(
-            "render: {per:?} per frame, {:.2}% of a core at 60 fps",
-            per.as_secs_f64() * 60. * 100.
+            "render: {per:?} per frame, {:.2}% of a core at 20 fps",
+            per.as_secs_f64() * 20. * 100.
         );
     }
 }

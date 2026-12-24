@@ -86,15 +86,22 @@ layout {
 ```
 
 Install the binary from the [releases](https://github.com/Filarh/niri-vu/releases) (built for
-Haswell or newer) and start it with niri:
+Haswell or newer) and start it with niri. The supplied service enables the border
+meter. To add the ink bar, install the optional systemd drop-in shown below; both outputs
+use the same PipeWire analysis in one process. The bar uses Ironbar's geometry defaults and
+reloads `~/.config/ironbar/colors.css` when playback starts:
 
 ```sh
 install -Dm755 niri-vu ~/.local/bin/niri-vu
 install -Dm644 niri-vu.service ~/.config/systemd/user/niri-vu.service
+install -Dm644 niri-vu.service.d/bar.conf ~/.config/systemd/user/niri-vu.service.d/bar.conf
 systemctl --user daemon-reload
 systemctl --user add-wants niri.service niri-vu.service
 systemctl --user start niri-vu.service
 ```
+
+The drop-in is optional; omit the `install` line to run only the border meter. To switch later,
+remove or add `~/.config/systemd/user/niri-vu.service.d/bar.conf`, then run `systemctl --user daemon-reload` and `systemctl --user restart niri-vu.service`.
 
 `niri-vu --dry-run` prints the levels instead of sending them. See `niri-vu --help` for the
 update rate, dB floor (`--floor-db`), attack/release times and peak hold.
