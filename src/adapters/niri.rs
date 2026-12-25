@@ -2,7 +2,7 @@
 //! `SetWindowBorderLevel` action.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,8 @@ pub struct NiriBorder {
     windows: HashMap<u64, (f64, String)>,
     /// Set when the connection to niri broke.
     pub failed: bool,
+    /// Set when niri closed the connection.
+    pub closed: bool,
     reported: bool,
 }
 
@@ -103,12 +105,12 @@ impl NiriBorder {
             output: Output::DryRun,
             windows: HashMap::new(),
             failed: false,
+            closed: false,
             reported: false,
         }
     }
 
-    /// A sink sending over `socket`, which it makes non-blocking: niri replies on it, and the
-    /// replies go to `on_replies()`.
+    /// A sink sending over `socket`, which it makes non-blocking: niri replies on it.
     pub fn ipc(socket: UnixStream) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         Ok(Self {
@@ -120,6 +122,7 @@ impl NiriBorder {
             },
             windows: HashMap::new(),
             failed: false,
+            closed: false,
             reported: false,
         })
     }
@@ -128,8 +131,36 @@ impl NiriBorder {
         self.windows = windows.outlines();
     }
 
-    /// Takes replies read from the socket: one line each.
-    pub fn on_replies(&mut self, bytes: &[u8]) {
+    /// Reads the replies that have come in. Only sending the next frame needs them, so they don't
+    /// wake the main loop.
+    fn read_replies(&mut self) {
+        let mut chunk = [0; 4096];
+        while let Output::Ipc {
+            socket,
+            in_flight: 1..,
+            ..
+        } = &mut self.output
+        {
+            match socket.read(&mut chunk) {
+                Ok(0) => {
+                    eprintln!("niri-vu: niri closed the connection");
+                    self.closed = true;
+                    return;
+                }
+                Ok(n) => self.on_replies(&chunk[..n]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+                Err(err) => {
+                    eprintln!("niri-vu: error reading niri replies: {err}");
+                    self.closed = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Takes replies: one line each.
+    fn on_replies(&mut self, bytes: &[u8]) {
         if let Output::Ipc {
             in_flight,
             waiting_since,
@@ -203,6 +234,10 @@ impl BorderSink for NiriBorder {
     fn ready(&mut self) -> bool {
         // Only queue new frames once niri has handled the previous ones: the latency stays at one
         // round trip even when niri handles fewer updates than we could send.
+        self.read_replies();
+        if self.closed {
+            return false;
+        }
         let written = self.write_pending();
         let answered = match &self.output {
             Output::DryRun => true,
@@ -324,6 +359,24 @@ mod tests {
         assert_eq!(action["id"], 7);
         assert_eq!(action["profile"][3], 0.25);
         assert_eq!(action["drops"][0]["neck"], 0.3);
+    }
+
+    #[test]
+    fn frames_wait_for_the_reply_and_a_closed_connection_is_noticed() {
+        let (ours, mut niri) = UnixStream::pair().unwrap();
+        let mut border = NiriBorder::ipc(ours).unwrap();
+        assert!(border.ready());
+        border.show(7, &BorderFrame::SILENT);
+        border.flush();
+        assert!(!border.ready());
+        niri.write_all(b"{\"Ok\":\"Handled\"}\n").unwrap();
+        assert!(border.ready());
+
+        border.show(7, &BorderFrame::SILENT);
+        border.flush();
+        drop(niri);
+        assert!(!border.ready());
+        assert!(border.closed && !border.failed);
     }
 
     #[test]

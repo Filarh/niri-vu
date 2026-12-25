@@ -210,12 +210,10 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     events.write_all(b"\"EventStream\"\n")?;
 
     // Border frames go over their own connection, whose replies come back on it.
-    let (border, replies) = if opts.dry_run {
-        (NiriBorder::dry_run(), None)
+    let border = if opts.dry_run {
+        NiriBorder::dry_run()
     } else {
-        let socket = UnixStream::connect(&socket_path)?;
-        let replies = socket.try_clone()?;
-        (NiriBorder::ipc(socket)?, Some(replies))
+        NiriBorder::ipc(UnixStream::connect(&socket_path)?)?
     };
 
     pw::init();
@@ -259,7 +257,7 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         let Some(rt) = weak.upgrade() else { return };
         let mut rt = rt.borrow_mut();
         rt.app.tick();
-        if rt.app.border.failed {
+        if rt.app.border.failed || rt.app.border.closed {
             main_loop.quit();
         }
         rt.update_timer();
@@ -366,35 +364,6 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
                 app.source.set_windows(windows.by_pid());
             }
         });
-
-    let weak = Rc::downgrade(&rt);
-    let _replies_source = replies.map(|replies| {
-        main_loop
-            .loop_()
-            .add_io(replies, IoFlags::IN, move |socket| {
-                let mut chunk = [0; 4096];
-                match socket.read(&mut chunk) {
-                    Ok(0) => {
-                        eprintln!("niri-vu: niri closed the connection");
-                        main_loop.quit();
-                    }
-                    Ok(n) => {
-                        if let Some(rt) = weak.upgrade() {
-                            rt.borrow_mut().app.border.on_replies(&chunk[..n]);
-                        }
-                    }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                        ) => {}
-                    Err(err) => {
-                        eprintln!("niri-vu: error reading niri replies: {err}");
-                        main_loop.quit();
-                    }
-                }
-            })
-    });
 
     main_loop.run();
 
