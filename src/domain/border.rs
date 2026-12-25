@@ -6,6 +6,9 @@ use super::ear::{Heard, Note, HITS, NOTES};
 /// Smallest changes of a note worth sending: strength, and pitch in semitones.
 const STRONGER: f32 = 0.02;
 const HIGHER: f32 = 0.04;
+/// How many frames a note that doesn't change goes unsent at most: niri takes a sound that it hears
+/// nothing of for longer to be over.
+const UNSENT: u32 = 4;
 
 /// What a window sounds like.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,11 +41,14 @@ impl BorderFrame {
 pub struct BorderMeter {
     frame: BorderFrame,
     sent: BorderFrame,
+    /// How many frames ago that was.
+    since: u32,
 }
 
 impl BorderMeter {
     /// Takes what is heard now, nothing once the window stopped playing.
     pub fn step(&mut self, heard: &Heard) {
+        self.since += 1;
         self.frame.notes = heard.notes;
         for (hit, heard) in self.frame.hits.iter_mut().zip(heard.hits) {
             *hit = hit.max(heard);
@@ -64,11 +70,13 @@ impl BorderMeter {
             (a, b) => a.is_some() != b.is_some(),
         };
         let mut notes = self.frame.notes.iter().zip(&self.sent.notes);
-        self.frame.hits != [0.; HITS] || notes.any(|(a, b)| differs(a, b))
+        let is_due = self.since >= UNSENT && self.frame.notes().next().is_some();
+        is_due || self.frame.hits != [0.; HITS] || notes.any(|(a, b)| differs(a, b))
     }
 
     pub fn mark_sent(&mut self) {
         self.sent = self.frame.clone();
+        self.since = 0;
         // Every hit is sent once.
         self.frame.hits = [0.; HITS];
     }
@@ -106,6 +114,20 @@ mod tests {
         meter.mark_sent();
         meter.step(&heard(0.5, 60., 0.));
         assert!(!meter.is_worth_sending());
+    }
+
+    #[test]
+    fn a_note_that_does_not_change_is_still_sent_now_and_then() {
+        let mut meter = BorderMeter::default();
+        let mut sent = 0;
+        for _ in 0..30 {
+            meter.step(&heard(0.5, 60., 0.));
+            if meter.is_worth_sending() {
+                meter.mark_sent();
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 8);
     }
 
     #[test]
