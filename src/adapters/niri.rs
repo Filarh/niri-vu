@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use niri_ipc::state::{EventStreamStatePart as _, WindowsState};
 use niri_ipc::Event;
 
+use super::decimal::write_decimal;
 use crate::domain::border::BorderFrame;
 use crate::ports::BorderSink;
 
@@ -263,15 +264,14 @@ impl BorderSink for NiriBorder {
 fn write_request(out: &mut Vec<u8>, window: u64, frame: &BorderFrame) -> io::Result<()> {
     write!(
         out,
-        r#"{{"Action":{{"SetWindowBorderLevel":{{"id":{window},"level":{},"peak":{},"profile":["#,
-        frame.level, frame.peak
+        r#"{{"Action":{{"SetWindowBorderLevel":{{"id":{window}"#
     )?;
+    write_field(out, r#","level":"#, frame.level)?;
+    write_field(out, r#","peak":"#, frame.peak)?;
+    out.extend_from_slice(br#","profile":["#);
     if !frame.is_silent() {
         for (i, v) in frame.profile.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            write!(out, "{v}")?;
+            write_field(out, if i > 0 { "," } else { "" }, *v)?;
         }
     }
     out.extend_from_slice(br#"],"drops":["#);
@@ -279,14 +279,21 @@ fn write_request(out: &mut Vec<u8>, window: u64, frame: &BorderFrame) -> io::Res
         if i > 0 {
             out.push(b',');
         }
-        write!(
-            out,
-            r#"{{"position":{},"distance":{},"size":{},"alpha":{},"base":{},"neck":{}}}"#,
-            d.position, d.distance, d.size, d.alpha, d.base, d.neck
-        )?;
+        write_field(out, r#"{"position":"#, d.position)?;
+        write_field(out, r#","distance":"#, d.distance)?;
+        write_field(out, r#","size":"#, d.size)?;
+        write_field(out, r#","alpha":"#, d.alpha)?;
+        write_field(out, r#","base":"#, d.base)?;
+        write_field(out, r#","neck":"#, d.neck)?;
+        out.push(b'}');
     }
     out.extend_from_slice(b"]}}}\n");
     Ok(())
+}
+
+fn write_field(out: &mut Vec<u8>, before: &str, value: f64) -> io::Result<()> {
+    out.extend_from_slice(before.as_bytes());
+    write_decimal(out, value)
 }
 
 #[cfg(test)]
