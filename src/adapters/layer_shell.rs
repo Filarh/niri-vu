@@ -392,11 +392,14 @@ impl Stroke {
     }
 }
 
-#[derive(Clone, Copy)]
+/// The paper's texture. It and the ink's field are stored column by column, so that a stroke,
+/// drawn across the bar, runs along memory.
+#[derive(Default)]
 struct Paper {
-    grain: f32,
-    fibers: f32,
-    mask: f32,
+    grain: Vec<f32>,
+    /// Part of the pigment that the fibers let through.
+    intake: Vec<f32>,
+    mask: Vec<f32>,
 }
 
 /// The renderer: buffers allocated once per size, reused every frame.
@@ -404,7 +407,7 @@ struct Ink {
     width: usize,
     height: usize,
     strokes: [Stroke; ALL],
-    paper: Vec<Paper>,
+    paper: Paper,
     field: Vec<f32>,
     pixels: Vec<u8>,
     /// Premultiplied BGRA at each ink density. Rebuilt only on a palette change.
@@ -417,7 +420,7 @@ impl Ink {
             width: 0,
             height: 0,
             strokes: std::array::from_fn(Stroke::new),
-            paper: Vec::new(),
+            paper: Paper::default(),
             field: Vec::new(),
             pixels: Vec::new(),
             pigment: palette.ramp(),
@@ -449,18 +452,22 @@ impl Ink {
             a + (b - a) * ty
         };
 
-        self.paper = (0..width * height)
-            .map(|i| {
-                let (x, y) = ((i % width) as f32 + 0.5, (i / width) as f32 + 0.5);
+        let texture = |sample: &dyn Fn(f32, f32) -> f32| -> Vec<f32> {
+            (0..width * height)
+                .map(|i| sample((i / height) as f32 + 0.5, (i % height) as f32 + 0.5))
+                .collect()
+        };
+        self.paper = Paper {
+            grain: texture(&|x, y| {
+                (value(x / 4., y / 2.5) - 0.5) * 0.93 + (value(x, y) - 0.5) * 0.64
+            }),
+            intake: texture(&|x, y| {
                 let warp = value(x / 13., y / 7.);
                 let fibers = value(x / 8., y + 3. * warp);
-                Paper {
-                    grain: (value(x / 4., y / 2.5) - 0.5) * 0.93 + (value(x, y) - 0.5) * 0.64,
-                    fibers: smoothstep(0.54, 0.8, fibers),
-                    mask: rounded_mask(x, y, w, h, radius),
-                }
-            })
-            .collect();
+                1. - 0.84 * smoothstep(0.54, 0.8, fibers)
+            }),
+            mask: texture(&|x, y| rounded_mask(x, y, w, h, radius)),
+        };
     }
 
     /// Renders premultiplied ARGB8888 pixels.
@@ -515,15 +522,21 @@ impl Ink {
                 let y0 = (center - spread * 1.25).floor().max(0.) as usize;
                 let y1 = ((center + spread * 1.25).ceil() as usize).min(height);
                 let load = 1. - t * t * (1. - 0.12 * along);
-                for y in y0..y1 {
-                    let i = y * width + x;
-                    let paper = self.paper[i];
+                if y0 >= y1 {
+                    continue;
+                }
+                let column = x * height + y0..x * height + y1;
+                let field = &mut self.field[column.clone()];
+                let grain = &self.paper.grain[column.clone()];
+                let intake = &self.paper.intake[column];
+                let rows = y0 as i32..;
+                for (((f, grain), intake), y) in field.iter_mut().zip(grain).zip(intake).zip(rows) {
                     let v = (y as f32 + 0.5 - center) / spread;
-                    let pressure = load - v * v + paper.grain * (0.9 + along * 0.3);
+                    let pressure = load - v * v + grain * (0.9 + along * 0.3);
                     // Fibers pull pigment out once. Adjacent strokes can touch
                     // without their faint edges adding up to a solid ribbon.
-                    let deposit = pressure * (1. - 0.84 * paper.fibers) * density;
-                    self.field[i] = self.field[i].max(deposit);
+                    let deposit = pressure * intake * density;
+                    *f = f.max(deposit);
                 }
             }
         }
@@ -541,24 +554,23 @@ impl Ink {
                 for x in x0..x1 {
                     let d2 = (x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2);
                     let deposit = (r + 0.5 - d2.sqrt()).min(1.) * droplet.alpha * 1.65;
-                    let f = &mut self.field[y * width + x];
+                    let f = &mut self.field[x * height + y];
                     *f = f.max(deposit);
                 }
             }
         }
 
-        for ((out, paper), &f) in self
-            .pixels
-            .chunks_exact_mut(4)
-            .zip(&self.paper)
-            .zip(&self.field)
-        {
-            if f < 0.02 {
-                continue;
+        for (y, row) in self.pixels.chunks_exact_mut(width * 4).enumerate() {
+            let field = self.field[y..].iter().step_by(height);
+            let mask = self.paper.mask[y..].iter().step_by(height);
+            for ((out, &f), mask) in row.chunks_exact_mut(4).zip(field).zip(mask) {
+                if f < 0.02 {
+                    continue;
+                }
+                let color = self.pigment[((f * 170.) as usize).min(255)];
+                let a = alpha * mask;
+                out.copy_from_slice(&color.map(|c| (c * a + 0.5) as u8));
             }
-            let color = self.pigment[((f * 170.) as usize).min(255)];
-            let a = alpha * paper.mask;
-            out.copy_from_slice(&color.map(|c| (c * a + 0.5) as u8));
         }
         &self.pixels
     }
