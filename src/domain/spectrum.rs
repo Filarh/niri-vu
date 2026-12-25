@@ -37,6 +37,8 @@ pub type Amplitudes = [f32; ALL];
 pub struct Analyzer {
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
+    /// The latest window of every channel as a ring written twice, `FFT_LEN` apart, so that the
+    /// window is always in one piece, starting at `write`.
     history: [Vec<f32>; CHANNELS],
     write: usize,
     pending: usize,
@@ -88,7 +90,7 @@ impl Analyzer {
         Self {
             fft,
             window,
-            history: std::array::from_fn(|_| vec![0.; FFT_LEN]),
+            history: std::array::from_fn(|_| vec![0.; 2 * FFT_LEN]),
             write: 0,
             pending: 0,
             input,
@@ -113,12 +115,25 @@ impl Analyzer {
             self.silent_run = 0;
         }
 
-        for frame in samples.chunks_exact(CHANNELS) {
-            for (history, sample) in self.history.iter_mut().zip(frame) {
-                history[self.write] = *sample;
+        let mut samples = samples;
+        while samples.len() >= CHANNELS {
+            // Up to the next analysis or the end of the ring.
+            let len = (samples.len() / CHANNELS)
+                .min(HOP - self.pending)
+                .min(FFT_LEN - self.write);
+            let (run, rest) = samples.split_at(len * CHANNELS);
+            samples = rest;
+            for (channel, history) in self.history.iter_mut().enumerate() {
+                let (first, second) = history.split_at_mut(FFT_LEN);
+                let range = self.write..self.write + len;
+                let copies = first[range.clone()].iter_mut().zip(&mut second[range]);
+                for ((a, b), frame) in copies.zip(run.chunks_exact(CHANNELS)) {
+                    *a = frame[channel];
+                    *b = frame[channel];
+                }
             }
-            self.write = (self.write + 1) % FFT_LEN;
-            self.pending += 1;
+            self.write = (self.write + len) % FFT_LEN;
+            self.pending += len;
             if self.pending >= HOP {
                 self.pending = 0;
                 if self.analyze() {
@@ -134,10 +149,10 @@ impl Analyzer {
         let norm = 1. / (1.5 * (FFT_LEN as f32 / 4.).powi(2));
 
         for channel in 0..CHANNELS {
-            let history = &self.history[channel];
             // Oldest sample first.
-            for (i, input) in self.input.iter_mut().enumerate() {
-                *input = history[(self.write + i) % FFT_LEN] * self.window[i];
+            let history = &self.history[channel][self.write..];
+            for ((input, sample), weight) in self.input.iter_mut().zip(history).zip(&self.window) {
+                *input = sample * weight;
             }
             if self
                 .fft
