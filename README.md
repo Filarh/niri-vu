@@ -1,14 +1,10 @@
 # niri-vu
 
-Shows the audio of every [niri](https://github.com/niri-wm/niri) window that plays sound on its
-border: a glow whose width follows the window's spectrum, wrapped around its outline (bass at the
-bottom, highs at the top, left channel on the left), with ink drops that pinch off the glow and
-fly away on hits. Optionally, it also shows everything playing as sumi-e ink blots behind a top
-bar, from the same analysis.
+Listens to every [niri](https://github.com/niri-wm/niri) window that plays sound and tells niri
+what it hears: the notes that hold on and the hits, live, which niri shows as ink behind the
+window. Optionally, it also shows everything playing as sumi-e ink blots behind a top bar.
 
-It needs a niri build with the `SetWindowBorderLevel` IPC action taking a profile and drops, and
-the `level-meter` layout option, from the
-[`window-border-level`](https://github.com/Filarh/niri/tree/window-border-level) branch.
+It needs a niri build whose `SetWindowBorderLevel` IPC action takes notes and hits.
 
 ## How it works
 
@@ -21,32 +17,28 @@ the `level-meter` layout option, from the
   thread measures the peak and runs a spectrum analysis: a 1024-point FFT per channel every 512
   samples at 48 kHz, summed into 12 log-spaced bands per channel from 40 Hz to 16 kHz, with
   everything allocated up front.
-- Each band has a fast envelope (instant attack, 120 ms release) that shapes the glow, and a
-  band jumping above its slower envelope flings a few ink drops off its stretch of the outline:
-  each pinches off on a thinning neck, snaps and flies on, fading within about a quarter second.
-- The level is the sample peak on a dB scale, like a PPM: peaks from `--floor-db` (-45 dBFS by
-  default) up to 0 dBFS fill the meter linearly in dB, so -13 dBFS lights about 70% of it and
-  -30 dBFS about a third. The ballistics and the peak hold below work on this dB scale.
-- A timer at the display rate (60 Hz by default) runs the level, on a dB scale, through VU/PPM
-  ballistics: 10 ms attack, 300 ms release, and a peak-hold mark that holds for 1 s and then
-  falls. It sends `SetWindowBorderLevel` at most once per tick per window, and only when the
-  level or peak changes by at least 1%. When a stream stops, its windows decay smoothly to 0.
+- On the same thread an ear follows up to six notes at once, 47 times per second: their pitch, how
+  strong they are, and when they end. It also hears low, middle and high hits. It learns what is
+  loud in a song while it plays, and never looks ahead.
+- A timer (30 Hz by default) sends `SetWindowBorderLevel` when some note begins, ends or changes,
+  or on a hit. Every hit is sent once, also if niri was busy when it came.
+- `--floor-db` (-45 dBFS by default) is the sample peak below which a stream counts as silent.
 - PipeWire recycles global ids, and a bind can race with the removal of its global. Errors from
   such stale bindings are not fatal: niri-vu drops all its bindings and resyncs from a fresh
   registry. `scripts/stream-churn-test.sh` exercises this.
 - Requests to niri never block: a new batch only goes out once niri has replied to the previous
   one, so if niri is busy the latest levels are sent when it catches up, with no backlog.
-- The timer only runs while some window shows a level. Once everything has decayed to 0 it stops,
-  and the data thread wakes the main loop again when a monitor hears sound, so paused or silent
-  streams cost nothing either. When nothing plays there are no monitor streams at all: the daemon
-  sleeps until a PipeWire or niri event arrives.
+- The timer only runs while something sounds. Then it stops, and the data thread wakes the main
+  loop again when a monitor hears sound, so paused or silent streams cost nothing either. When
+  nothing plays there are no monitor streams at all: the daemon sleeps until a PipeWire or niri
+  event arrives.
 
 ## Structure
 
 Ports and adapters, in one process with one source of truth:
 
-- `src/domain`: the pure core, with no I/O: spectrum analysis, the border and bar meters'
-  ballistics, and the drops' physics. Deterministic, and unit-tested, also with recorded music
+- `src/domain`: the pure core, with no I/O: the ear, the spectrum analysis, and what the window
+  and the bar show of them. Deterministic, and unit-tested, also with recorded music
   (`tests/fixtures`).
 - `src/ports.rs`: the input port `AudioSource`, and the output ports `BorderSink` and `BarSink`.
 - `src/adapters`: PipeWire (one monitor and one analysis per stream), niri's IPC, and a
@@ -103,8 +95,8 @@ systemctl --user start niri-vu.service
 The drop-in is optional; omit the `install` line to run only the border meter. To switch later,
 remove or add `~/.config/systemd/user/niri-vu.service.d/bar.conf`, then run `systemctl --user daemon-reload` and `systemctl --user restart niri-vu.service`.
 
-`niri-vu --dry-run` prints the levels instead of sending them. See `niri-vu --help` for the
-update rate, dB floor (`--floor-db`), attack/release times and peak hold.
+`niri-vu --dry-run` prints what is heard instead of sending it. See `niri-vu --help` for the
+update rate and the dB floor (`--floor-db`).
 
 ## Limitations
 

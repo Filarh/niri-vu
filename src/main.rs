@@ -1,8 +1,8 @@
-//! niri-vu: shows the audio of every window that plays sound on its niri border, and optionally
+//! niri-vu: tells niri the notes and hits of every window that plays sound, and optionally shows
 //! the audio of everything playing as ink blots behind a top bar.
 //!
 //! Structure (ports and adapters):
-//! - `domain`: the pure core, spectrum analysis and the meters' ballistics.
+//! - `domain`: the pure core, spectrum analysis and what the sinks show of it.
 //! - `ports`: the audio source, border sink and bar sink interfaces.
 //! - `adapters`: PipeWire, niri's IPC and a layer-shell surface.
 //! - `app`: one tick that reads the source once and feeds both sinks.
@@ -34,23 +34,19 @@ use adapters::layer_shell::{BarOptions, LayerShellBar};
 use adapters::niri::{NiriBorder, NiriWindows};
 use adapters::pipewire::{PipeWireSource, Waker};
 use app::App;
-use domain::border::Ballistics;
 
 const USAGE: &str = "\
 Usage: niri-vu [OPTIONS]
 
-Shows the audio of every window that plays sound on its niri border: a glow whose width follows
-the window's spectrum around its outline, with ink drops flung off on hits. Needs a niri build
-with the SetWindowBorderLevel IPC action taking a profile and drops.
+Listens to every window that plays sound and tells niri its notes, for as long as they hold on, and
+its hits, which niri shows as ink behind the window. Needs a niri build with the
+SetWindowBorderLevel IPC action taking notes and hits.
 
 Options:
-      --dry-run         Print window levels instead of sending them to niri
-      --rate <HZ>       Most level updates per second, like the display refresh [default: 60]
+      --dry-run         Print what is heard instead of sending them to niri
+      --rate <HZ>       Most updates per second; the ink moves at 24 [default: 30]
       --floor-db <DB>   Peak level shown as an empty meter, in dBFS; peaks from there up to
                         0 dBFS fill the meter linearly in dB [default: -45]
-      --attack <MS>     Rise time constant in milliseconds [default: 10]
-      --release <MS>    Fall time constant in milliseconds [default: 300]
-      --hold <MS>       How long the peak mark holds before falling, 0 to hide it [default: 1000]
 
 Ink blots behind a top bar, from the same analysis (off unless --bar is given):
       --bar                 Show everything playing as ink blots on a layer behind a top bar
@@ -73,9 +69,6 @@ struct Options {
     dry_run: bool,
     rate: f64,
     floor_db: f64,
-    attack_ms: f64,
-    release_ms: f64,
-    hold_ms: f64,
     bar: Option<BarOptions>,
 }
 
@@ -122,11 +115,8 @@ fn main() {
 fn parse_args() -> Options {
     let mut opts = Options {
         dry_run: false,
-        rate: 60.,
+        rate: 30.,
         floor_db: -45.,
-        attack_ms: 10.,
-        release_ms: 300.,
-        hold_ms: 1000.,
         bar: None,
     };
     let mut bar = false;
@@ -160,9 +150,6 @@ fn parse_args() -> Options {
             "--rate" => opts.rate = number(&mut args, "--rate", 1., 240.),
             // --floor is the name of earlier versions.
             "--floor-db" | "--floor" => opts.floor_db = number(&mut args, "--floor-db", -120., -1.),
-            "--attack" => opts.attack_ms = number(&mut args, "--attack", 0., 10_000.),
-            "--release" => opts.release_ms = number(&mut args, "--release", 0., 10_000.),
-            "--hold" => opts.hold_ms = number(&mut args, "--hold", 0., 10_000.),
             "--bar" => bar = true,
             "--bar-height" => bar_opts.height = number(&mut args, "--bar-height", 1., 1000.) as u32,
             "--bar-margin-top" => {
@@ -242,10 +229,8 @@ fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     };
     let bar_fd = bar.as_ref().map(LayerShellBar::fd).transpose()?;
 
-    let dt = 1. / opts.rate;
-    let ballistics = Ballistics::new(dt, opts.attack_ms, opts.release_ms, opts.hold_ms);
     let rt = Rc::new(RefCell::new(Runtime {
-        app: App::new(source, border, bar, ballistics, opts.floor_db),
+        app: App::new(source, border, bar, 1. / opts.rate, opts.floor_db),
         windows: NiriWindows::default(),
         timer: None,
         timer_armed: false,

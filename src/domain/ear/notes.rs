@@ -36,7 +36,7 @@ const STRUCK: f32 = 0.3;
 /// How long the loudest is remembered for, in seconds.
 const MEMORY: f32 = 5.;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Note {
     /// Different for every note.
     pub id: u32,

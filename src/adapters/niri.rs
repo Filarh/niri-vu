@@ -56,16 +56,11 @@ impl NiriWindows {
         by_pid
     }
 
-    /// Outline length and app id of every window.
-    fn outlines(&self) -> HashMap<u64, (f64, String)> {
-        self.state
-            .windows
-            .values()
-            .map(|w| {
-                let (width, height) = w.layout.window_size;
-                let perimeter = 2. * f64::from(width + height);
-                (w.id, (perimeter, w.app_id.clone().unwrap_or_default()))
-            })
+    /// App id of every window.
+    fn app_ids(&self) -> HashMap<u64, String> {
+        let windows = self.state.windows.values();
+        windows
+            .map(|w| (w.id, w.app_id.clone().unwrap_or_default()))
             .collect()
     }
 }
@@ -91,7 +86,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct NiriBorder {
     output: Output,
-    windows: HashMap<u64, (f64, String)>,
+    windows: HashMap<u64, String>,
     /// Set when the connection to niri broke.
     pub failed: bool,
     /// Set when niri closed the connection.
@@ -128,7 +123,7 @@ impl NiriBorder {
     }
 
     pub fn set_windows(&mut self, windows: &NiriWindows) {
-        self.windows = windows.outlines();
+        self.windows = windows.app_ids();
     }
 
     /// Reads the replies that have come in. Only sending the next frame needs them, so they don't
@@ -177,7 +172,7 @@ impl NiriBorder {
             self.reported = true;
             eprintln!(
                 "niri-vu: niri rejected a request (does it support SetWindowBorderLevel with \
-                 profile and drops?): {}",
+                 notes and hits?): {}",
                 String::from_utf8_lossy(bytes).trim()
             );
         }
@@ -259,22 +254,21 @@ impl BorderSink for NiriBorder {
         written && answered
     }
 
-    fn perimeter(&self, window: u64) -> Option<f64> {
-        self.windows.get(&window).map(|(perimeter, _)| *perimeter)
+    fn has(&self, window: u64) -> bool {
+        self.windows.contains_key(&window)
     }
 
     fn show(&mut self, window: u64, frame: &BorderFrame) {
         match &mut self.output {
             Output::DryRun => {
-                let app_id = self.windows.get(&window).map_or("", |(_, a)| a.as_str());
-                let bars: String = frame
-                    .profile
-                    .iter()
-                    .map(|v| b" .:-=+*#"[(v * 7.).round() as usize] as char)
+                let app_id = self.windows.get(&window).map_or("", String::as_str);
+                let notes: String = frame
+                    .notes()
+                    .map(|note| format!(" {}:{:.1}:{:.2}", note.id, note.pitch, note.strength))
                     .collect();
                 println!(
-                    "window {window} ({app_id}) level {:.3} peak {:.3} [{bars}] drops {}",
-                    frame.level, frame.peak, frame.drop_count
+                    "window {window} ({app_id}) hits {:.2?} notes{notes}",
+                    frame.hits
                 );
             }
             Output::Ipc {
@@ -301,55 +295,45 @@ fn write_request(out: &mut Vec<u8>, window: u64, frame: &BorderFrame) -> io::Res
         out,
         r#"{{"Action":{{"SetWindowBorderLevel":{{"id":{window}"#
     )?;
-    write_field(out, r#","level":"#, frame.level)?;
-    write_field(out, r#","peak":"#, frame.peak)?;
-    out.extend_from_slice(br#","profile":["#);
-    if !frame.is_silent() {
-        for (i, v) in frame.profile.iter().enumerate() {
-            write_field(out, if i > 0 { "," } else { "" }, *v)?;
-        }
-    }
-    out.extend_from_slice(br#"],"drops":["#);
-    for (i, d) in frame.drops().iter().enumerate() {
+    write_field(out, r#","level":"#, frame.level())?;
+    out.extend_from_slice(br#","notes":["#);
+    for (i, note) in frame.notes().enumerate() {
         if i > 0 {
             out.push(b',');
         }
-        write_field(out, r#"{"position":"#, d.position)?;
-        write_field(out, r#","distance":"#, d.distance)?;
-        write_field(out, r#","size":"#, d.size)?;
-        write_field(out, r#","alpha":"#, d.alpha)?;
-        write_field(out, r#","base":"#, d.base)?;
-        write_field(out, r#","neck":"#, d.neck)?;
+        write!(out, r#"{{"id":{}"#, note.id)?;
+        write_field(out, r#","pitch":"#, note.pitch)?;
+        write_field(out, r#","strength":"#, note.strength)?;
         out.push(b'}');
+    }
+    out.extend_from_slice(br#"],"hits":["#);
+    for (i, hit) in frame.hits.iter().enumerate() {
+        write_field(out, if i > 0 { "," } else { "" }, *hit)?;
     }
     out.extend_from_slice(b"]}}}\n");
     Ok(())
 }
 
-fn write_field(out: &mut Vec<u8>, before: &str, value: f64) -> io::Result<()> {
+fn write_field(out: &mut Vec<u8>, before: &str, value: f32) -> io::Result<()> {
     out.extend_from_slice(before.as_bytes());
-    write_decimal(out, value)
+    write_decimal(out, (f64::from(value) * 1000.).round() / 1000.)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::border::DropShape;
+    use crate::domain::ear::Note;
 
     #[test]
     fn requests_are_valid_niri_ipc_json() {
-        let mut frame = BorderFrame::SILENT;
-        frame.level = 0.5;
-        frame.profile[3] = 0.25;
-        frame.drops[0] = DropShape {
-            position: 0.1,
-            distance: 4.5,
-            size: 2.,
-            alpha: 0.8,
-            base: 0.09,
-            neck: 0.3,
-        };
-        frame.drop_count = 1;
+        let mut frame = BorderFrame::default();
+        frame.notes[3] = Some(Note {
+            id: 12,
+            pitch: 57.25,
+            strength: 0.5,
+            ..Note::default()
+        });
+        frame.hits[1] = 0.75;
 
         let mut out = Vec::new();
         write_request(&mut out, 7, &frame).unwrap();
@@ -357,8 +341,10 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
         let action = &json["Action"]["SetWindowBorderLevel"];
         assert_eq!(action["id"], 7);
-        assert_eq!(action["profile"][3], 0.25);
-        assert_eq!(action["drops"][0]["neck"], 0.3);
+        assert_eq!(action["level"], 0.75);
+        assert_eq!(action["notes"][0]["id"], 12);
+        assert_eq!(action["notes"][0]["pitch"], 57.25);
+        assert_eq!(action["hits"][1], 0.75);
     }
 
     #[test]
@@ -366,13 +352,13 @@ mod tests {
         let (ours, mut niri) = UnixStream::pair().unwrap();
         let mut border = NiriBorder::ipc(ours).unwrap();
         assert!(border.ready());
-        border.show(7, &BorderFrame::SILENT);
+        border.show(7, &BorderFrame::default());
         border.flush();
         assert!(!border.ready());
         niri.write_all(b"{\"Ok\":\"Handled\"}\n").unwrap();
         assert!(border.ready());
 
-        border.show(7, &BorderFrame::SILENT);
+        border.show(7, &BorderFrame::default());
         border.flush();
         drop(niri);
         assert!(!border.ready());
@@ -382,10 +368,10 @@ mod tests {
     #[test]
     fn silent_requests_clear_the_border() {
         let mut out = Vec::new();
-        write_request(&mut out, 7, &BorderFrame::SILENT).unwrap();
+        write_request(&mut out, 7, &BorderFrame::default()).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(
-            text.contains(r#""level":0,"peak":0,"profile":[],"drops":[]"#),
+            text.contains(r#""level":0,"notes":[],"hits":[0,0,0]"#),
             "{text}"
         );
     }

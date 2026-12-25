@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use pipewire as pw;
@@ -24,8 +24,9 @@ use pw::stream::{StreamFlags, StreamListener, StreamRc};
 use pw::types::ObjectType;
 
 use super::procfs::{parent_pid, resolve_namespaced_pid};
-use crate::domain::spectrum::{Amplitudes, Analyzer, ALL, CHANNELS, RATE};
-use crate::ports::AudioSource;
+use crate::domain::ear::{Ear, Heard, Note, HITS, NOTES};
+use crate::domain::spectrum::{Analyzer, ALL, CHANNELS, RATE};
+use crate::ports::{AudioSource, Playing};
 
 /// Media roles of short sounds that are not worth showing.
 const IGNORED_ROLES: &[&str] = &["event", "a11y", "notification", "accessibility"];
@@ -74,14 +75,80 @@ struct Published {
     fresh: AtomicBool,
     /// Highest band amplitudes since the last read, as `f32` bits.
     bands: [AtomicU32; ALL],
+    /// The notes that sound now, see [`pack()`].
+    notes: [AtomicU64; NOTES],
+    /// Hardest hits since the last read, as `f32` bits.
+    hits: [AtomicU32; HITS],
+}
+
+/// Steps per semitone and of the strength in a packed note.
+const PITCH_STEPS: f32 = 256.;
+const STRENGTH_STEPS: f32 = 65_535.;
+
+/// What the ink needs of a note in one atomic, so that it's never read half written. A place
+/// without a note is 0.
+fn pack(note: &Option<Note>) -> u64 {
+    note.map_or(0, |note| {
+        let pitch = (note.pitch * PITCH_STEPS) as u16;
+        let strength = (note.strength * STRENGTH_STEPS).max(1.) as u16;
+        u64::from(note.id) << 32 | u64::from(pitch) << 16 | u64::from(strength)
+    })
+}
+
+fn unpack(bits: u64) -> Option<Note> {
+    (bits != 0).then(|| Note {
+        id: (bits >> 32) as u32,
+        pitch: f32::from((bits >> 16) as u16) / PITCH_STEPS,
+        strength: f32::from(bits as u16) / STRENGTH_STEPS,
+        ..Note::default()
+    })
+}
+
+impl Published {
+    fn new() -> Self {
+        Self {
+            peak: AtomicU32::new(0),
+            fresh: AtomicBool::new(false),
+            bands: std::array::from_fn(|_| AtomicU32::new(0)),
+            notes: std::array::from_fn(|_| AtomicU64::new(0)),
+            hits: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+
+    fn hear(&self, heard: &Heard) {
+        for (published, note) in self.notes.iter().zip(&heard.notes) {
+            published.store(pack(note), Ordering::Relaxed);
+        }
+        raise(&self.hits, &heard.hits);
+    }
+
+    /// What was published since the last time.
+    fn take(&self) -> Playing {
+        let take = |bits: &AtomicU32| f32::from_bits(bits.swap(0, Ordering::Relaxed));
+        Playing {
+            peak: take(&self.peak),
+            bands: std::array::from_fn(|i| take(&self.bands[i])),
+            heard: Heard {
+                notes: std::array::from_fn(|i| unpack(self.notes[i].load(Ordering::Relaxed))),
+                hits: std::array::from_fn(|i| take(&self.hits[i])),
+            },
+        }
+    }
+}
+
+/// Bits of non-negative floats order like the floats themselves.
+fn raise(published: &[AtomicU32], values: &[f32]) {
+    for (published, value) in published.iter().zip(values) {
+        published.fetch_max(value.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// A passive monitor stream connected to the output of one playback stream.
 struct Monitor {
     published: Arc<Published>,
-    /// The last buffers' peak and bands, and the reads since they arrived.
-    last: Cell<(f32, Amplitudes, u32)>,
-    _listener: StreamListener<Analyzer>,
+    /// What the last buffers brought, and the reads since they arrived.
+    last: Cell<(Playing, u32)>,
+    _listener: StreamListener<(Analyzer, Ear)>,
     stream: StreamRc,
 }
 
@@ -258,30 +325,28 @@ impl PipeWireSource {
 }
 
 impl AudioSource for PipeWireSource {
-    fn read(&mut self, dt: f64, f: &mut dyn FnMut(&[u64], f32, &Amplitudes)) {
+    fn read(&mut self, dt: f64, f: &mut dyn FnMut(&[u64], &Playing)) {
         let inner = self.inner.borrow();
         for stream in inner.streams.values() {
             let Some(monitor) = &stream.monitor else {
                 continue;
             };
             let published = &monitor.published;
-            let (mut peak, mut bands, mut age) = monitor.last.get();
+            let (mut playing, mut age) = monitor.last.get();
             if published.fresh.swap(false, Ordering::Relaxed) {
-                peak = f32::from_bits(published.peak.swap(0, Ordering::Relaxed));
-                bands = std::array::from_fn(|i| {
-                    f32::from_bits(published.bands[i].swap(0, Ordering::Relaxed))
-                });
+                playing = published.take();
                 age = 0;
             } else {
-                // No buffer since the last read: keep the last levels for a little while.
+                // No buffer since the last read: what it brought goes on for a little while, but
+                // every hit counts once.
                 age = age.saturating_add(1);
+                playing.heard.hits = [0.; HITS];
                 if f64::from(age) * dt > BUFFER_HOLD {
-                    peak = 0.;
-                    bands = [0.; ALL];
+                    playing = Playing::default();
                 }
             }
-            monitor.last.set((peak, bands, age));
-            f(&stream.windows, peak, &bands);
+            monitor.last.set((playing, age));
+            f(&stream.windows, &playing);
         }
     }
 
@@ -597,17 +662,13 @@ fn create_monitor(
     };
     let stream = StreamRc::new(core.clone(), "niri-vu", props)?;
 
-    let published = Arc::new(Published {
-        peak: AtomicU32::new(0),
-        fresh: AtomicBool::new(false),
-        bands: std::array::from_fn(|_| AtomicU32::new(0)),
-    });
+    let published = Arc::new(Published::new());
     let rt = published.clone();
-    // Runs on the PipeWire data thread: it only touches atomics and the analyzer, which doesn't
-    // allocate.
+    // Runs on the PipeWire data thread: it only touches atomics, the analyzer and the ear, which
+    // don't allocate.
     let listener = stream
-        .add_local_listener_with_user_data(Analyzer::new())
-        .process(move |stream, analyzer| {
+        .add_local_listener_with_user_data((Analyzer::new(), Ear::new()))
+        .process(move |stream, (analyzer, ear)| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
@@ -623,12 +684,8 @@ fn create_monitor(
                 for sample in samples {
                     max = max.max(sample.abs());
                 }
-                analyzer.push(samples, |amplitudes| {
-                    for (published, amplitude) in rt.bands.iter().zip(amplitudes) {
-                        // Bits of non-negative floats order like the floats themselves.
-                        published.fetch_max(amplitude.to_bits(), Ordering::Relaxed);
-                    }
-                });
+                analyzer.push(samples, |amplitudes| raise(&rt.bands, amplitudes));
+                ear.push(samples, |heard| rt.hear(heard));
             }
             rt.peak.fetch_max(max.to_bits(), Ordering::Relaxed);
             rt.fresh.store(true, Ordering::Relaxed);
@@ -667,8 +724,46 @@ fn create_monitor(
 
     Ok(Monitor {
         published,
-        last: Cell::new((0., [0.; ALL], 0)),
+        last: Cell::new((Playing::default(), 0)),
         _listener: listener,
         stream,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_survive_being_published() {
+        let note = Note {
+            id: 70_000,
+            pitch: 61.5,
+            strength: 0.4,
+            ..Note::default()
+        };
+        let back = unpack(pack(&Some(note))).unwrap();
+        assert_eq!((back.id, back.pitch), (70_000, 61.5));
+        assert!((back.strength - 0.4).abs() < 1e-3);
+        assert_eq!(unpack(pack(&None)), None);
+    }
+
+    #[test]
+    fn a_hit_is_taken_once_and_a_note_for_as_long_as_it_sounds() {
+        let published = Published::new();
+        let mut heard = Heard::default();
+        heard.notes[0] = Some(Note {
+            id: 3,
+            strength: 1.,
+            ..Note::default()
+        });
+        heard.hits[2] = 0.6;
+        published.hear(&heard);
+        heard.hits[2] = 0.;
+        published.hear(&heard);
+        assert_eq!(published.take().heard.hits[2], 0.6);
+        let again = published.take().heard;
+        assert_eq!(again.hits[2], 0.);
+        assert!(again.notes[0].is_some());
+    }
 }

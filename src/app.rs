@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 
 use crate::domain::bar::BarMeter;
-use crate::domain::border::{Ballistics, BorderMeter};
+use crate::domain::border::BorderMeter;
+use crate::domain::ear::Heard;
 use crate::domain::rng::Rng;
 use crate::domain::spectrum::{band_to_level, peak_to_level, ALL};
 use crate::ports::{AudioSource, BarSink, BorderSink};
@@ -13,73 +14,60 @@ pub struct App<A, B, R> {
     pub source: A,
     pub border: B,
     pub bar: Option<R>,
-    ballistics: Ballistics,
+    /// Length of a tick, in seconds.
+    dt: f64,
     floor_db: f64,
     meters: HashMap<u64, BorderMeter>,
     bar_meter: BarMeter,
     bar_wet: bool,
     rng: Rng,
-    time: f64,
-    /// Every playing window's target level and band levels, reused every tick.
-    targets: HashMap<u64, (f64, [f64; ALL])>,
+    /// The level of the loudest stream of every playing window, and what it plays. Reused every
+    /// tick.
+    targets: HashMap<u64, (f64, Heard)>,
 }
 
 impl<A: AudioSource, B: BorderSink, R: BarSink> App<A, B, R> {
-    pub fn new(
-        source: A,
-        border: B,
-        bar: Option<R>,
-        ballistics: Ballistics,
-        floor_db: f64,
-    ) -> Self {
+    pub fn new(source: A, border: B, bar: Option<R>, dt: f64, floor_db: f64) -> Self {
         Self {
             source,
             border,
             bar,
-            ballistics,
+            dt,
             floor_db,
             meters: HashMap::new(),
-            bar_meter: BarMeter::new(ballistics.dt),
+            bar_meter: BarMeter::new(dt),
             bar_wet: false,
             rng: Rng::new(0x5eed),
-            time: 0.,
             targets: HashMap::new(),
         }
     }
 
     /// Runs one tick. Returns whether anything still shows, so that ticking should go on.
     pub fn tick(&mut self) -> bool {
-        let b = self.ballistics;
-        self.time += b.dt;
-        let time = self.time;
-
         // Read every stream once: the loudest per window, and per band for the bar.
         let Self {
             source,
             targets,
             meters,
             floor_db,
+            dt,
             ..
         } = self;
         targets.clear();
         let mut bar_bands = [0f64; ALL];
-        source.read(b.dt, &mut |windows, peak, amplitudes| {
-            let level = peak_to_level(peak, *floor_db);
-            let bands: [f64; ALL] =
-                std::array::from_fn(|i| band_to_level(amplitudes[i], i, *floor_db));
-            for (bar, band) in bar_bands.iter_mut().zip(bands) {
-                *bar = bar.max(band);
+        source.read(*dt, &mut |windows, playing| {
+            let level = peak_to_level(playing.peak, *floor_db);
+            for (i, bar) in bar_bands.iter_mut().enumerate() {
+                *bar = bar.max(band_to_level(playing.bands[i], i, *floor_db));
+            }
+            if level <= 0. {
+                return;
             }
             for window in windows {
-                let target = targets.entry(*window).or_insert((0., [0.; ALL]));
-                target.0 = target.0.max(level);
-                for (t, band) in target.1.iter_mut().zip(bands) {
-                    *t = t.max(band);
-                }
-                if level > 0. {
-                    meters
-                        .entry(*window)
-                        .or_insert_with(|| BorderMeter::new(&b));
+                meters.entry(*window).or_default();
+                let target = targets.entry(*window).or_default();
+                if level > target.0 {
+                    *target = (level, playing.heard);
                 }
             }
         });
@@ -96,23 +84,20 @@ impl<A: AudioSource, B: BorderSink, R: BarSink> App<A, B, R> {
             border,
             meters,
             targets,
-            rng,
             ..
         } = self;
         meters.retain(|window, meter| {
-            let Some(perimeter) = border.perimeter(*window) else {
-                // The window is gone.
+            if !border.has(*window) {
                 return false;
-            };
-            // Windows that stopped playing decay towards 0.
-            let (target, bands) = targets.get(window).copied().unwrap_or((0., [0.; ALL]));
-            meter.step(&b, target, &bands, time, rng);
-            let frame = meter.frame(&b, time, perimeter);
-            if ready && meter.worth_sending(&frame) {
-                border.show(*window, &frame);
-                meter.mark_sent(&frame);
             }
-            !meter.is_done(&frame)
+            let playing = targets.get(window);
+            // Nothing sounds anymore on windows that stopped playing.
+            meter.step(&playing.map(|(_, heard)| *heard).unwrap_or_default());
+            if ready && meter.is_worth_sending() {
+                border.show(*window, meter.frame());
+                meter.mark_sent();
+            }
+            playing.is_some() || !meter.is_done()
         });
         self.border.flush();
 
@@ -128,12 +113,12 @@ impl<A: AudioSource, B: BorderSink, R: BarSink> App<A, B, R> {
         !self.meters.is_empty() || self.bar_wet || self.source.is_awake()
     }
 
-    /// Clears every border before exiting.
+    /// Ends every sound before exiting.
     pub fn clear(&mut self) {
-        for (window, meter) in self.meters.drain() {
-            let silent = crate::domain::border::BorderFrame::SILENT;
-            if !meter.is_done(&silent) {
-                self.border.show(window, &silent);
+        for (window, mut meter) in self.meters.drain() {
+            meter.step(&Heard::default());
+            if meter.is_worth_sending() {
+                self.border.show(window, meter.frame());
             }
         }
         self.border.flush();
@@ -145,19 +130,21 @@ mod tests {
     use super::*;
     use crate::domain::bar::BarFrame;
     use crate::domain::border::BorderFrame;
-    use crate::domain::spectrum::{Amplitudes, Analyzer};
+    use crate::domain::ear::Ear;
+    use crate::domain::spectrum::Analyzer;
+    use crate::ports::Playing;
 
     /// A source playing scripted readings, one per tick, on window 1.
     struct ScriptedSource {
-        readings: Vec<(f32, Amplitudes)>,
+        readings: Vec<Playing>,
         tick: usize,
         asleep: bool,
     }
 
     impl AudioSource for ScriptedSource {
-        fn read(&mut self, _dt: f64, f: &mut dyn FnMut(&[u64], f32, &Amplitudes)) {
-            if let Some((peak, bands)) = self.readings.get(self.tick) {
-                f(&[1], *peak, bands);
+        fn read(&mut self, _dt: f64, f: &mut dyn FnMut(&[u64], &Playing)) {
+            if let Some(playing) = self.readings.get(self.tick) {
+                f(&[1], playing);
             }
             self.tick += 1;
         }
@@ -174,10 +161,12 @@ mod tests {
         samples: Vec<f32>,
         pos: usize,
         analyzer: Analyzer,
+        ear: Ear,
+        heard: Heard,
     }
 
     impl AudioSource for PcmSource {
-        fn read(&mut self, dt: f64, f: &mut dyn FnMut(&[u64], f32, &Amplitudes)) {
+        fn read(&mut self, dt: f64, f: &mut dyn FnMut(&[u64], &Playing)) {
             let len = (dt * 48_000.) as usize * 2;
             let end = (self.pos + len).min(self.samples.len());
             let chunk = &self.samples[self.pos..end];
@@ -189,7 +178,20 @@ mod tests {
                     *m = m.max(*x);
                 }
             });
-            f(&[1], peak, &bands);
+            self.heard.hits = Default::default();
+            let heard = &mut self.heard;
+            self.ear.push(chunk, |now| {
+                heard.notes = now.notes;
+                for (hit, now) in heard.hits.iter_mut().zip(now.hits) {
+                    *hit = hit.max(now);
+                }
+            });
+            let playing = Playing {
+                peak,
+                bands,
+                heard: self.heard,
+            };
+            f(&[1], &playing);
         }
         fn is_awake(&self) -> bool {
             true
@@ -208,8 +210,8 @@ mod tests {
         fn ready(&mut self) -> bool {
             !self.busy
         }
-        fn perimeter(&self, _window: u64) -> Option<f64> {
-            (!self.closed).then_some(2000.)
+        fn has(&self, _window: u64) -> bool {
+            !self.closed
         }
         fn show(&mut self, window: u64, frame: &BorderFrame) {
             self.frames.push((window, frame.clone()));
@@ -228,9 +230,7 @@ mod tests {
         }
     }
 
-    fn ballistics() -> Ballistics {
-        Ballistics::new(1. / 60., 10., 300., 1000.)
-    }
+    const DT: f64 = 1. / 30.;
 
     fn fixture() -> Vec<f32> {
         include_bytes!("../tests/fixtures/funkorama-2s.s16le")
@@ -248,34 +248,32 @@ mod tests {
             samples,
             pos: 0,
             analyzer: Analyzer::new(),
+            ear: Ear::new(),
+            heard: Heard::default(),
         };
         let mut app = App::new(
             source,
             RecordingBorder::default(),
             Some(RecordingBar::default()),
-            ballistics(),
+            DT,
             -45.,
         );
 
         let mut showing = true;
-        for _ in 0..300 {
+        for _ in 0..150 {
             showing = app.tick();
         }
         assert!(!showing, "still showing after three seconds of silence");
 
         let border = &app.border.frames;
         let bar = &app.bar.as_ref().unwrap().frames;
-        // The music shows on the border and the bar, with drops flung on its hits.
+        // The music shows on the border and the bar, with its notes and hits.
         assert!(border.len() > 30, "{}", border.len());
-        assert!(border.iter().any(|(_, f)| f.drop_count > 0));
+        assert!(border
+            .iter()
+            .any(|(_, f)| f.hits.iter().any(|hit| *hit > 0.)));
+        assert!(border.iter().any(|(_, f)| f.notes().count() > 1));
         assert!(bar.iter().any(|f| f.droplet_count > 0));
-        // The glow varies strongly along the outline: loud bands swell, quiet ones stay thin.
-        let uneven = border.iter().any(|(_, f)| {
-            let max = f.profile.iter().copied().fold(0., f64::max);
-            let min = f.profile.iter().copied().fold(1., f64::min);
-            max - min > 0.6
-        });
-        assert!(uneven);
         // It ends cleared.
         assert!(border.last().unwrap().1.is_silent());
         assert!(bar.last().unwrap().is_dry());
@@ -283,10 +281,13 @@ mod tests {
 
     #[test]
     fn nothing_is_sent_while_the_sink_is_busy_and_closed_windows_are_dropped() {
-        let mut bands = [0f32; ALL];
-        bands[0] = 0.5;
+        let mut playing = Playing {
+            peak: 0.5,
+            ..Playing::default()
+        };
+        playing.heard.hits[0] = 0.7;
         let source = ScriptedSource {
-            readings: vec![(0.5, bands); 10],
+            readings: vec![playing; 10],
             tick: 0,
             asleep: false,
         };
@@ -294,7 +295,7 @@ mod tests {
             busy: true,
             ..Default::default()
         };
-        let mut app = App::<_, _, RecordingBar>::new(source, border, None, ballistics(), -45.);
+        let mut app = App::<_, _, RecordingBar>::new(source, border, None, DT, -45.);
 
         app.tick();
         assert!(app.border.frames.is_empty());
@@ -312,7 +313,7 @@ mod tests {
     #[test]
     fn silence_sends_nothing_and_sleeps() {
         let source = ScriptedSource {
-            readings: vec![(0., [0.; ALL]); 5],
+            readings: vec![Playing::default(); 5],
             tick: 0,
             asleep: false,
         };
@@ -320,7 +321,7 @@ mod tests {
             source,
             RecordingBorder::default(),
             Some(RecordingBar::default()),
-            ballistics(),
+            DT,
             -45.,
         );
         assert!(!app.tick());

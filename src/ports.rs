@@ -4,13 +4,25 @@
 
 use crate::domain::bar::BarFrame;
 use crate::domain::border::BorderFrame;
+use crate::domain::ear::Heard;
 use crate::domain::spectrum::Amplitudes;
+
+/// What an audible stream plays.
+#[derive(Clone, Copy, Default)]
+pub struct Playing {
+    /// Peak sample value since the last read.
+    pub peak: f32,
+    /// Band amplitudes since the last read.
+    pub bands: Amplitudes,
+    /// The notes that sound now, and the hits since the last read.
+    pub heard: Heard,
+}
 
 /// Input port: the audio that is playing.
 pub trait AudioSource {
-    /// Calls `f` for every audible stream with the windows it plays on (maybe none), its peak
-    /// sample value and its band amplitudes since the last read. `dt` is the time since then.
-    fn read(&mut self, dt: f64, f: &mut dyn FnMut(&[u64], f32, &Amplitudes));
+    /// Calls `f` for every audible stream with the windows it plays on (maybe none). `dt` is the
+    /// time since the last read.
+    fn read(&mut self, dt: f64, f: &mut dyn FnMut(&[u64], &Playing));
 
     /// Whether some stream may be playing sound right now, so that the app should keep reading.
     fn is_awake(&self) -> bool;
@@ -25,8 +37,8 @@ pub trait BorderSink {
     /// that frames never queue up.
     fn ready(&mut self) -> bool;
 
-    /// Length of a window's outline in logical pixels, or `None` once the window is gone.
-    fn perimeter(&self, window: u64) -> Option<f64>;
+    /// Whether the window is still there.
+    fn has(&self, window: u64) -> bool;
 
     fn show(&mut self, window: u64, frame: &BorderFrame);
 
