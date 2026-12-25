@@ -4,5 +4,6 @@
 pub mod bar;
 pub mod border;
 pub mod contrast;
+pub mod ear;
 pub mod rng;
 pub mod spectrum;
